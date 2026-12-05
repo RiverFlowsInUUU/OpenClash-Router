@@ -316,6 +316,19 @@ curl -sL -o /tmp/mihomo-config.yaml \
 
 **查不到就说查不到**，把链接给用户自己看 —— 禁止编造字段名、选项值、错误解释。
 
+### 先分清「输入」还是「输出」
+
+UCI 里的选项不都是开关。有一类是插件**自己算出来、写回去当状态**的（用于停机还原、幂等判断），
+把它当开关写，等于伪造状态。判法只有一条 —— 改之前先 grep 实现：
+
+```bash
+$OC run "grep -rn <选项名> /usr/share/openclash/ /etc/init.d/openclash"
+```
+
+看它出现在 `uci set <选项名>=<常量>` 的**左边**（输出，别手改）还是右边（输入，可以改）。
+已知的输出型：`filter_aaaa_dns`（标记"曾改过 dnsmasq 的 AAAA 过滤"，专条见 §10）、
+`dnsmasq_filter_aaaa` / `dnsmasq_server` / `dnsmasq_cachesize`（备份值）、`redirect_dns`。
+
 ---
 
 ## 4 · 环境坑（iStoreOS 实测，动手前扫一眼）
@@ -574,10 +587,17 @@ print('\n'.join(difflib.unified_diff(a,b,'old','now',lineterm='',n=1)))
 
 ### 第 2 步 · 已知的高危被改项（实测清单）
 
+> [!WARNING]
+> **表里的「正常值」是「在健康机器上你会看到的读数」，不是「可以照着设成这个数」。**
+> 有若干项是插件自己算出来的结果标记，手写回去等于伪造状态 —— `filter_aaaa_dns` 就是典型：
+> 手动设 `1` 会让停机还原时把 dnsmasq 的 `filter_aaaa` 写成空值，**AAAA 过滤失效 ⇒ 首连全部等超时**。
+> 改值前先在源码里确认这一项是「输入」还是「输出」：`grep -rn <选项名> /usr/share/openclash/ /etc/init.d/openclash`。
+> 排查这类问题时，把它们当**证据**读，不要当**开关**写。
+
 | 被改项 | 正常值 | 改坏的后果 | 特征现象 |
 |--------|-------|-----------|---------|
-| `filter_aaaa_dns` | `1` | DNS 返回 AAAA，流量走 IPv6 | 旁路由无 IPv6 时**大量超时** |
-| `dnsmasq_filter_aaaa` | `1` | dnsmasq 侧也不过滤 AAAA | 同上，双保险失效 |
+| `filter_aaaa_dns` | **`0`（多数情况）** | 它不是开关，是插件的「我改过 dnsmasq，停机要还原」标记 | 见下方专条 |
+| `dnsmasq_filter_aaaa` | 只在标记为 1 时存在 | 是 `filter_aaaa_dns=1` 时对 dnsmasq 原值的备份 | 同上 |
 | `core_type` | `Smart` | 内核被换（Smart↔Meta） | 绑定 Smart 的策略组行为异常 |
 | `smart_enable` | `1` | Smart 特性全关 | `smart_*` / `lgbm_*` 系列选项一起失效 |
 | `enable_geoip_dat` | 视部署 | 改变 GeoIP 加载方式 | 规则匹配异常 |
@@ -591,6 +611,32 @@ print('\n'.join(difflib.unified_diff(a,b,'old','now',lineterm='',n=1)))
 
 > ⚠️ **最后两项是一对连体坑**，见下方「DNS 劫持方式与访问控制」专节 ——
 > 用户点一下 UI 弹窗就会同时踩到，且**路由器自身测试仍然正常**，极易误判为"已修好"。
+
+#### `filter_aaaa_dns` 专条（2026-12-05 源码复核，此前记反过）
+
+它是**插件的内部标记**，不是用户开关。`/etc/init.d/openclash` 的 `change_dnsmasq()`：
+
+```sh
+if [ "$1" -eq 1 ] && [ "$ipv6_dns" -eq 1 ] && [ -n "$(ip6tables -t mangle -L ...)" ]; then
+   uci -q set openclash.config.dnsmasq_filter_aaaa="$(uci -q get dhcp.@dnsmasq[0].filter_aaaa)"
+   uci -q set dhcp.@dnsmasq[0].filter_aaaa=0     # 关掉 dnsmasq 的 AAAA 过滤
+   uci -q set openclash.config.filter_aaaa_dns=1 # 记下"我动过，停机要还原"
+else
+   uci -q set openclash.config.filter_aaaa_dns=0 # 没动过
+fi
+```
+
+⇒ **真正的开关是 `ipv6_dns`（内核侧）与 `dhcp.@dnsmasq[0].filter_aaaa`（dnsmasq 侧）**，`filter_aaaa_dns` 只是它们的结果。
+
+| 部署 | 正确状态 |
+|---|---|
+| 无 IPv6 出口（旁路由常见） | `ipv6_dns=0`、`dhcp.dnsmasq.filter_aaaa=1`、`filter_aaaa_dns=0` |
+| 要跑 IPv6 流量 | `ipv6_enable=1` + `ipv6_dns=1` ⇒ 插件自动把 dnsmasq 的 `filter_aaaa` 置 0 并记 `filter_aaaa_dns=1` |
+
+⚠️ **手改 `filter_aaaa_dns=1` 是个坑**：`ipv6_dns=0` 时下次启动会被上面的 `else` 覆盖回 0；而 `restore_dnsmasq()` 会在它等于 1 时执行
+`uci set dhcp.@dnsmasq[0].filter_aaaa="$dnsmasq_filter_aaaa"` —— 若此时备份变量是空的，`filter_aaaa` 被设成空值、AAAA 过滤失效，设备拿到 AAAA 又无路可走 ⇒ 首连全部等超时。
+
+> 判据别用「`filter_aaaa_dns` 是不是 1」：先 `uci get openclash.@openclash[0].ipv6_dns`，再 `uci get dhcp.@dnsmasq[0].filter_aaaa`，两个值互相矛盾才是问题。
 
 ### 第 2.5 步 · DNS 劫持方式与访问控制（连体坑，实测）
 
