@@ -811,8 +811,9 @@ tailscale netcheck | grep "IPv6:"
 |---|---|---|
 | 光猫 WAN 是真公网 IPv4 | 端口映射到软路由 `41641` | `tailscale debug restun` 出现 `stun4localport` 且端口相同 |
 | CGNAT 但能下发 IPv6-PD | **IPv6 直连，不做任何端口映射** | `tailscale ping` 显示 `via [<全局IPv6>]` |
+| CGNAT 且无 IPv6 | 无解：接受 DERP / 打 10000 申请公网 IP / 自建国内 DERP | 只能优化体验（面板换 SPA），不能提速 |
 
-### 11.4 四个「绝对不要」（每个都造成过事故）
+### 11.4 五个「绝对不要」（每个都造成过事故）
 
 | ❌ 不要 | 后果 |
 |---|---|
@@ -820,6 +821,7 @@ tailscale netcheck | grep "IPv6:"
 | 在 `openclash_mangle` 加 41641 绕过 | 那是在 forward 链上，本机发出的包不经过 → 计数器涨但零效果 |
 | 给 DERP 服务器 IP 段加 `DIRECT` | 污染正常分流，且 IP 段会变 |
 | 用路由器自身 `curl` 做验收 | 走 local 表恒 200 / 走 `nat_output` 不受 LAN AC 限制 → 假绿 |
+| 只设 `ipv6_dns=1` 就以为国内有 AAAA | fake-ip-filter 之外一律空 AAAA，国内外全瞎（§4.11） |
 
 ### 11.5 最小可用组合（OpenClash 这一侧，就两条）
 
@@ -831,8 +833,21 @@ tailscale netcheck | grep "IPv6:"
 
 ```sh
 # 自定义防火墙钩子（每次 OpenClash 重启自动重插）
+# 清理必须按 "udp sport 41641" 匹配，不要按 comment —— 手工插的规则没 comment，
+# 只按 comment 删会留下它，链里两条并存且旧的在前（本项目真实踩过）
+for h in $(nft -a list chain inet fw4 mangle_output 2>/dev/null \
+           | grep 'udp sport 41641' | sed 's/.*handle //'); do
+    nft delete rule inet fw4 mangle_output handle "$h" 2>/dev/null
+done
 nft insert rule inet fw4 mangle_output \
     meta l4proto udp udp sport 41641 counter return comment "tailscale-udp-direct"
+```
+
+走 IPv6 时还要第三条（否则国内也拿不到 AAAA）：
+
+```yaml
+fake-ip-filter:
+  - "rule-set:cn"
 ```
 
 ### 11.6 可移植性（换环境必须重取，不能照抄）
