@@ -122,10 +122,10 @@ tailscale netcheck | grep "IPv4:"                    # 显示的是机场 IP 而
 ```
 光猫(拨号, WAN=100.64/10 即CGNAT, 自己也在做 NAT)
   └─ 小米路由器(WAN=192.168.1.2 static, LAN=192.168.2.1, 不做 DHCP 给下游)
-       └─ iStoreOS 旁路由(192.168.2.168, 无 WAN 口, 默认路由指小米)
+       └─ iStoreOS 旁路由(<ROUTER_LAN_IP>, 无 WAN 口, 默认路由指小米)
             ├─ OpenClash (TPROXY 全量劫持 TCP+UDP, router_self_proxy=1)
             ├─ tailscaled (要打洞)
-            └─ 内网设备(网关指向 192.168.2.168)
+            └─ 内网设备(网关指向 <ROUTER_LAN_IP>)
 ```
 
 冲突面 4 处：**双层 NAT × 旁路由无 WAN 口 × TPROXY 全量劫持 × 自身流量也代理**。
@@ -320,17 +320,28 @@ nft insert rule inet fw4 openclash_mangle meta l4proto udp udp sport 41641 count
 
 ```sh
 #!/bin/sh
-# 先按 comment 删旧规则（幂等）
-nft -a list chain inet fw4 mangle_output 2>/dev/null | \
-    grep 'tailscale-udp-direct' | \
-    awk '{print $NF}' | \
-    xargs -r -n1 nft delete rule inet fw4 mangle_output handle 2>/dev/null
+# 清理时按 "udp sport 41641" 匹配，不要按 comment 匹配。
+# 原因：手工插的规则没有 comment，只按 comment 删会留下它，
+# 结果链里两条一样的规则并存，旧的那条还在前面 —— 本项目真实踩过。
+nft list chain inet fw4 mangle_output >/dev/null 2>&1 || exit 0
 
-nft list chain inet fw4 mangle_output >/dev/null 2>&1 && \
-    nft insert rule inet fw4 mangle_output \
-        meta l4proto udp udp sport 41641 counter return \
-        comment "tailscale-udp-direct"
+for h in $(nft -a list chain inet fw4 mangle_output 2>/dev/null \
+           | grep 'udp sport 41641' \
+           | sed 's/.*handle //'); do
+    nft delete rule inet fw4 mangle_output handle "$h" 2>/dev/null
+done
+
+nft insert rule inet fw4 mangle_output \
+    meta l4proto udp udp sport 41641 counter return \
+    comment "tailscale-udp-direct"
 ```
+
+**自检（幂等性）**：先手工插一条无 comment 的同款规则，再执行上面的脚本，
+`grep -c 'udp sport 41641'` 必须等于 **1**。等于 2 就说明清理逻辑写错了。
+
+BusyBox 兼容性已实测：`xargs -r -n1` 与 `awk '{...; exit N}'` 在 iStoreOS 24.x 自带的
+busybox 1.37 上都能用，但上面的 `for h in $(...)` 写法不依赖它们，更省心。
+`od` 在该 busybox 上**不存在**，别用它做 shebang 校验，用 `head -c 2`。
 
 > **注意 OpenClash 重启期间 `openclash_mangle` 链会消失 3–5 秒**，
 > 这时 `nft list chain` 报 `Error: No such file or directory` 属正常，等链重建即可。
@@ -354,7 +365,7 @@ nft list chain inet fw4 mangle_output >/dev/null 2>&1 && \
 ```
 
 **为什么当时自测全绿**：`ip rule` 第一条是 `0: from all lookup local`，
-优先级最高。所以 `curl 192.168.2.168` 永远 200 —— 本机到本机走 local 表，
+优先级最高。所以 `curl <ROUTER_LAN_IP>` 永远 200 —— 本机到本机走 local 表，
 **根本不经过那条坏掉的规则**。
 
 **验收必须用另一台机器**（或用外网视角），不能用路由器自己 curl 自己。
@@ -460,6 +471,33 @@ tailscale ping -c 3 <手机节点名>
 不需要任何入站规则、不需要 UPnP、不需要 DMZ。
 本文作者的环境里，光猫和小米上的 `UDP 41641` 映射**一条都没起作用**（都配了，全是白配）。
 
+**⚠️ 必须知道的副作用：IPv6 数据面完全不经过 OpenClash。**
+
+OpenClash 的 TPROXY 规则写的是 IPv4：
+
+```nft
+chain openclash_mangle {
+    ip daddr @localnetwork return
+    meta l4proto udp tproxy ip to 127.0.0.1:7895 accept   # ← 只匹配 IPv4
+}
+```
+
+`ip protocol udp` 严格匹配 IPv4，IPv6 流量一条都不进 mihomo。所以：
+
+| 现象 | 含义 |
+|---|---|
+| 国内站点的 IPv6 直连 | 正常，本来也不需要代理 |
+| 境外站点的 IPv6 直连 | **不受代理控制**，出口是你的真实 IPv6 |
+| `mihomo` 的 `/connections` 里看不到任何 IPv6 连接 | 正常，不是故障 |
+
+这就是为什么本项目的做法是「**境外域名一律不给 AAAA**」
+（`fake-ip-filter` 只放 `rule-set:cn`，见 §4.11）——
+从 DNS 层掐掉境外 IPv6，让它们只能走 IPv4 + 代理。
+如果境外域名拿到了 AAAA，浏览器会优先用 IPv6 直连，**绕过全部分流规则**。
+
+反过来也要注意：出问题排查时，`ip -6 addr` 有地址、`curl -6` 却失败，
+说明问题不在 OpenClash（它压根没参与），而在上游 IPv6 路由。
+
 ### 3.7 持久化（否则重启一次就回到解放前）
 
 三件套，缺一不可：
@@ -481,14 +519,28 @@ EOF
 
 # 兜底默认路由：不依赖 RA 是否及时到达
 GW=$(ip -6 route show default proto ra 2>/dev/null | awk '/default via/ {print $3; exit}')
-[ -n "$GW" ] && ip -6 route show default | grep -q "metric 2048" || \
-    ip -6 route add default via "$GW" dev br-lan metric 2048 2>/dev/null
+if [ -n "$GW" ]; then
+    ip -6 route show default | grep -q "metric 2048" || \
+        ip -6 route add default via "$GW" dev br-lan metric 2048 2>/dev/null
+fi
 
 sleep 6
 if ! /usr/bin/tailscale netcheck 2>/dev/null | grep -q "IPv6: yes"; then
     /etc/init.d/tailscale restart >/dev/null 2>&1
 fi
 ```
+
+> **rc.local 有两件事容易踩**
+>
+> ① `rc.local` 执行时机很早，上游路由器的 RA 可能还没到，`GW` 取到空值 →
+> 这条兜底静默失效。本项目的实际部署里，rc.local 直接写了固定的上游 link-local
+> （`fe80::xxxx:xxxx:xxxx:xxxx`，从 `ip -6 neigh` 或上游 LAN 口 MAC 用 EUI-64 推出来），
+> 因为那台路由器不会换。
+> **可移植的写法**：rc.local 用动态取值（取不到就跳过，不报错），
+> **真正的兜底交给 ③ 的 cron watchdog** —— 它每 5 分钟跑一次，那时 RA 早就到了。
+>
+> ② `sysctl -p /etc/sysctl.d/...` 必须写成显式文件名。`sysctl -p` 不带参数在
+> busybox 上行为不确定（有的版本不读整个目录）。
 
 **③ cron watchdog（每 5 分钟）**
 
@@ -507,7 +559,7 @@ fi
 
 | ❌ 错误自测 | 为什么无效 |
 |---|---|
-| 在路由器上 `curl http://192.168.2.168` | 走 local 表，永远 200，看不出路由坏了 |
+| 在路由器上 `curl http://<ROUTER_LAN_IP>` | 走 local 表，永远 200，看不出路由坏了 |
 | 在路由器上 `curl https://www.google.com` | 路由器自己走 `nat_output`，不受 LAN 访问控制限制 |
 | `tailscale status` 看到节点 Online | 只说明控制面连接正常，不代表数据面能过 |
 
@@ -547,11 +599,15 @@ fi
 **实际语义**：「允许其他节点主动连接到本设备」（相当于入站放行）。
 默认 false 时，别的节点 ping 本设备会超时 —— **这是正常现象，不是故障**。
 
-本项目里把它设成 true 之后：
-- `tailscale ping` 从超时变成能通（这是它的作用）
-- 但**打洞成功率没有任何变化**（这不是它的作用）
+本项目实测（值得记下来，因为和直觉相反）：
+- 设成 `true` 之后 `tailscale ping` **仍然超时**，用户侧体验「还是很卡」
+- 最终打通靠的是 IPv6，`allow-peer-access` 全程没起作用
+- IPv6 直连后即使它是 `false`，`tailscale ping` 也能拿到
+  `pong ... via [240e:...]:60114 in 22ms` —— 因为 DISCO 探测包是**双向同时出站**，
+  不是「一方主动连另一方」
 
-**真正决定打洞的是**：两边 NAT 类型 + 有一端能在固定端口收到包。
+**结论**：这个参数不是打洞的开关，改它等于没改。
+**真正决定打洞的是**：两边 NAT 类型 + 至少一端有全球可路由地址（IPv6 最省事）。
 
 ### 4.3 在 `openclash_mangle` 链上加 41641 绕过
 
@@ -601,11 +657,24 @@ tailscale set --advertise-routes=192.168.2.0/24
 
 `tailscale ping <surge节点>` 返回超时，但 `tailscale status` 显示 Online。
 
-**原因**：Surge 的 `allow-peer-access` 默认 false，不接别的节点发起的连接（含 ping）。
-**这不影响 Surge 主动连别人**，所以手机访问家里是正常的。
+**三个不同原因，别混为一谈**：
 
-**判别**：从**手机侧**看（Surge 的策略运行时状态）才准；
-从 PC 侧 `tailscale ping` 手机必然超时（除非把 allow-peer-access 打开）。
+| 现象 | 原因 | 是否故障 |
+|---|---|---|
+| `status` 显示 `offline, last seen Xm ago` | iOS 把 Surge 的网络扩展挂起了（后台超时） | 正常，让用户把 Surge 切前台 |
+| `status` Online 但 ping 超时，路径是 DERP | 只能中继，且中继 RTT 高 / 丢包 | 是，看 §3.6 换 IPv6 |
+| `status` Online、路径 direct，ping 仍超时 | `allow-peer-access = false` 且对方是「被动方」 | 看情况，见 §4.2 |
+
+**本项目的实测结论**：IPv6 直连建立后，`tailscale ping` 从路由器发出去是能通的
+（`pong ... via [240e:...] in 22–46ms`），此时 Surge 那边的 `allow-peer-access` 是
+`true`。但 §4.2 证明了它**不是**打通的原因 —— 别在下一次排障时又去改它。
+
+**判别先后顺序**：
+```bash
+tailscale status | grep <节点名>     # 先看 online / offline / direct / relay
+tailscale ping -c 3 <节点名>          # 再看实际路径
+```
+先看 `status`，别一上来就 `ping` —— 对方 offline 时 ping 必然超时，浪费 5 分钟。
 
 ### 4.8 用 TCP 入站探测判断「能不能打洞」
 
@@ -642,6 +711,66 @@ tailscale set --advertise-routes=192.168.2.0/24
 **教训**：定时回滚脚本**不能用「标记文件存在」做唯一条件**，
 必须让标记带上时间戳（`/tmp/ts_ok` 内容写成 `date +%s`），
 判断「标记比 guard 启动时间新」才算成功。
+
+### 4.11 只开 OpenClash 的 `ipv6_dns=1` 就想让国内拿到 AAAA
+
+**试过**：`uci set openclash.config.ipv6_dns=1` + restart。
+运行配置里确实出现 `ipv6: true` 和 `dns: ipv6: true` 了。
+
+**结果**：**国内外 AAAA 全部为空**。
+
+**根因**（这是 OpenClash + mihomo 最容易误判的一点）：
+
+```
+OpenClash 的 ipv6_dns 只决定「mihomo 允不允许返回 AAAA」
+能不能真拿到，取决于域名在不在 fake-ip-filter 里
+```
+
+`enhanced-mode: fake-ip` 且**没有**配 `fake-ip-range6` 时，mihomo 的行为是：
+
+| 域名位置 | A | AAAA |
+|---|---|---|
+| 在 `fake-ip-filter` 里 | 真实 A | **真实 AAAA** |
+| 不在 | fake A（`198.18.x.x`） | **空** |
+
+**反证实验**（一眼看清）：mihomo 的 REST API `/dns/query` **绕过 fake-ip**，
+所以 API 查得到 AAAA、客户端却查不到 —— 别拿 API 结果当验收，那是假的。
+
+```bash
+# 在路由器上，用客户端真实路径查（不是 API）
+# 名单内：
+nslookup -type=AAAA stun.l.google.com 127.0.0.1:7874    # → 有真实 AAAA
+# 名单外：
+nslookup -type=AAAA www.baidu.com 127.0.0.1:7874        # → 空
+```
+
+**正解**：把国内域名灌进 `fake-ip-filter`：
+
+```yaml
+fake-ip-filter:
+  - "+.tailscale.com"
+  - "+.ts.net"
+  - "+.r2049.cn"
+  - "rule-set:cn"        # ← 这一条，rule-provider 名见 rule-providers 段
+  # ...
+```
+
+**副作用（必须知道）**：国内域名不再拿 fake-ip，分流从「按域名规则」变成
+「按真实 IP 匹配」。所以：
+
+- `RULE-SET,xxx`（domain 型）对国内域名**不再命中**
+- `GEOIP,CN` / ipcidr 型 rule-set 仍正常
+- 结果就是国内流量按 IP 判定走 DIRECT —— 这正是我们想要的
+
+**去广告不受影响**：拦广告用的是 DNS 层
+`nameserver-policy: rule-set:RFU-ads: rcode://success`，
+命中就返回零记录空应答，与 fake-ip 完全无关。
+实测广告域名的 A 和 AAAA 都是空、`curl` 报 `err=6`（无法解析），
+而 `www.baidu.com` 正常。
+
+**一个容易忽略的泄漏面**：客户端如果自己用 DoH/DoT，或用了运营商下发的
+IPv6 DNS，这套就没用了。本项目必须把终端的 **IPv6 DNS 也指向内网 DNS**，
+否则境外域名会从 IPv6 DNS 拿到真实 AAAA，绕过整套设计。
 
 ---
 
@@ -825,16 +954,34 @@ Home Tailnet = tailscale, section-name=home
 [Tailscale home]
 auth-key = tskey-auth-xxxxx        # 或 interactive-login = true
 hostname = iphone-surge
-listen-port = 41641                # 6.1.0+
 magic-dns-short-name = true        # 6.1.0+
 exit-node = none
+underlying-proxy = DIRECT          # ★ 必须 DIRECT（默认就是），改成代理会强制 DERP-only
+derp-only = false                  # ★ 必须 false，true 就永远不打洞
 mtu = 1280
-allow-peer-access = true           # 只影响「别人连我」，不影响打洞
+# listen-port = 41641              # 6.1.0+；只在「家里有公网 IPv4 + 固定端口映射」时才需要
+# allow-peer-access = true         # 只影响「别人主动连我」，与打洞无关，见 §4.2
 
 [Rule]
 IP-CIDR,100.64.0.0/10,Home Tailnet,no-resolve
 DOMAIN-SUFFIX,<你的tailnet>.ts.net,Home Tailnet
 ```
+
+**两个「一改就废掉打洞」的参数**（文档里容易漏，实测有效）：
+
+| 参数 | 误设后果 | 正确值 |
+|---|---|---|
+| `underlying-proxy = <某代理>` | Surge 停用 direct 物理 UDP socket，**强制只走 DERP** | `DIRECT`（默认） |
+| `derp-only = true` | 直接放弃打洞 | `false`（默认） |
+
+**`listen-port` 什么时候有用、什么时候是废操作**：
+
+- ✅ 有用：家里有公网 IPv4，在光猫/路由器上把该端口 UDP 映射到设备
+- ❌ 无用：手机在蜂窝网上，运营商 CGNAT 不会给你保留端口 —— 本项目就是这种情况，
+  所以**不设 listen-port**（设了也不会生效，只是看着像配对了）
+
+**IPv6 场景下这两个参数全部无关**：IPv6 地址全球可路由，双方同时出站就能打通，
+不需要固定端口、不需要映射、也不需要 `allow-peer-access`。
 
 **关键坑**：`auto-add-magic-dns-rule`（默认 true）只自动路由 MagicDNS 后缀与各 peer 的 /32，
 **不覆盖子网路由**。所以要么显式加 `IP-CIDR,<内网网段>,Home Tailnet,no-resolve`，
@@ -865,13 +1012,21 @@ DOMAIN-SUFFIX,<你的tailnet>.ts.net,Home Tailnet
 
 ④ 无论走哪条，OpenClash 这一侧必须做两件事：
    PROCESS-NAME,tailscaled,DIRECT      （否则公布机场 IP）
-   nft insert rule inet fw4 mangle_output udp sport 41641 return   （否则 STUN 全 timeout）
+   nft insert rule inet fw4 mangle_output \
+       meta l4proto udp udp sport 41641 counter return   （否则 STUN 全 timeout）
+
+   走 IPv6 还要加第三件：
+   fake-ip-filter 加 "rule-set:cn"      （否则国内也拿不到 AAAA，见 §4.11）
 
 ⑤ 绝对不做：
    --accept-routes（table 52 事故）
    Windows 当子网路由器
-   在 openclash_mangle 加绕过规则
+   在 openclash_mangle 加绕过规则（那是 forward 链）
    给 DERP IP 段加 DIRECT
+   只开 ipv6_dns 就以为国内有 AAAA（§4.11）
 
 ⑥ 持久化三件套：sysctl.d / rc.local / cron watchdog
+
+⑦ IPv6 直连的副作用：数据面完全绕过 OpenClash，
+   所以境外域名必须从 DNS 层掐掉 AAAA，否则会走 IPv6 直连逃逸分流。
 ```
