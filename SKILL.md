@@ -1,6 +1,6 @@
 ---
 name: openclash-router
-description: 通过 SSH 操作 OpenWrt/iStoreOS 路由器上的 OpenClash —— 改配置、加节点、调分流规则、切换运行模式、配 DNS、排查代理不通、清理内存、管理订阅。只要用户提到软路由、路由器、旁路由、OpenClash、Clash、Mihomo、机场节点、订阅、分流、DNS 泄露、代理连不上，或让你看/改家里的网络设备配置，就应该使用这个技能——即使用户没有明说"OpenClash"或"路由器"。它负责环境准备（自动装依赖）、建立免密 SSH 连接、安全改配置与回滚。
+description: 通过 SSH 操作 OpenWrt/iStoreOS 路由器上的 OpenClash —— 改配置、加节点、调分流规则、切换运行模式、配 DNS、排查代理不通、清理内存、管理订阅。同时覆盖「人在外面访问家里内网」这条线：Tailscale 组建 tailnet、打洞直连与 DERP 中继的判别、CGNAT 判定、IPv6 直连、以及旁路由 TPROXY 与 Tailscale 的冲突。只要用户提到软路由、路由器、旁路由、OpenClash、Clash、Mihomo、机场节点、订阅、分流、DNS 泄露、代理连不上、Tailscale、打洞、内网穿透、回家访问 NAS 或路由器后台、P2P 连不上、CGNAT、DERP，或让你看/改家里的网络设备配置，就应该使用这个技能——即使用户没有明说"OpenClash"或"路由器"。它负责环境准备（自动装依赖）、建立免密 SSH 连接、安全改配置与回滚。
 ---
 
 # OpenClash 路由器操作
@@ -453,6 +453,12 @@ Fake-IP 模式下 `dig` 无意义（返回假 IP），要看规则命中。
 python <技能目录>/scripts/oc.py where      # 打印技能/脚本/配置绝对路径
 ```
 
+另有一个**推送型脚本**（不通过 oc.py 调用，直接拷到路由器上跑）：
+
+| 脚本 | 用途 |
+|---|---|
+| `scripts/ts_ipv6_guard.sh` | 旁路由 tailscaled 的 IPv6 直连自愈看门狗（cron 每 5 分钟）。见 §11 |
+
 | 命令 | 用途 |
 |------|------|
 | `doctor` | 环境自检。**每次会话第一条命令** |
@@ -513,8 +519,14 @@ python "$SKILL/scripts/oc.py" setup --host <IP> --user root --password '<密码>
 ~/.config/openclash-mgmt/
 ├── config.json      (600)  连接信息，不含密码
 ├── id_ed25519       (600)  私钥
-└── id_ed25519.pub   (644)  公钥（已部署到路由器）
+├── id_ed25519.pub   (644)  公钥（已部署到路由器）
+└── home-profile.md  (600)  本机真实拓扑档案（可选，见 §11.1）
 ```
+
+`home-profile.md` 是**本机实况**：几层 NAT、各段 IPv4/IPv6、设备 MAC、
+光猫/上游路由器的管理地址、历史事故时间线。
+它和 `config.json` 一样放在**仓库外**，因此可以写真实值 —— 这正是
+「仓库里放方法论（脱敏），本地放实况（真实）」这个分工的关键。
 
 - 换位置：`OC_CONFIG=...`（显式指定后只认它，不存在报 5）
 - 清除：`python "$SKILL/scripts/oc.py" forget -y`
@@ -756,4 +768,79 @@ cp -a /etc/config/openclash.bak-<日期> /etc/config/openclash && /etc/init.d/op
 - ❌ **只修了弹窗改的第一个选项就收工** → 「切防火墙转发」实际连改两项
   （`enable_redirect_dns` + `lan_ac_mode`），只修前一半，设备仍然全被排除。
   **UI 弹窗的副作用往往是复数，改完要逐项核对 UCI 与 nft 规则。**
+
+---
+
+## 11 · 家庭网络穿透（Tailscale 回家访问内网）
+
+**触发**：Tailscale / 打洞 / 回家访问 NAS 或路由器后台 / 内网穿透 / CGNAT / P2P 连不上 / DERP 中继慢。
+
+> 完整步骤、判据、失败清单、可移植性说明 → [`docs/tailscale-home.md`](docs/tailscale-home.md)
+> 自愈脚本 → [`scripts/ts_ipv6_guard.sh`](scripts/ts_ipv6_guard.sh)
+
+### 11.1 动手前：先读本机档案
+
+```bash
+# 若存在，先读懂真实拓扑，再动手（这是仓库外文件，永不上传）
+cat ~/.config/openclash-mgmt/home-profile.md
+```
+
+没有就先建立（模板见 `docs/tailscale-home.md` §5.3）。
+**不要靠猜**：层数、网段、WAN 侧地址族，猜错一次就是两小时白干。
+
+### 11.2 三条判据（不满足就别往下走）
+
+```bash
+# ① 是不是 CGNAT（决定 IPv4 打洞是否物理可能）
+#    看光猫 WAN 侧 IPv4 是否落在 100.64.0.0/10
+#    是 → 停止一切端口映射工作，改走 IPv6（§11.3）
+
+# ② OpenClash 有没有把 tailscaled 的流量吃掉
+tailscale netcheck | grep "IPv4:"
+#    显示机场/代理出口 IP 而不是真实 WAN → router_self_proxy=1 在代理它
+#    显示 UDP: false、STUN 全 timeout → UDP TPROXY 在劫持它
+
+# ③ 有没有可用的 IPv6
+tailscale netcheck | grep "IPv6:"
+#    "no" 但 OS has support → 路由器没拿到全局 IPv6（br-lan 的 accept_ra 或前置设备）
+```
+
+### 11.3 两条路线（互斥，先判定再选）
+
+| 条件 | 路线 | 验收判据 |
+|---|---|---|
+| 光猫 WAN 是真公网 IPv4 | 端口映射到软路由 `41641` | `tailscale debug restun` 出现 `stun4localport` 且端口相同 |
+| CGNAT 但能下发 IPv6-PD | **IPv6 直连，不做任何端口映射** | `tailscale ping` 显示 `via [<全局IPv6>]` |
+
+### 11.4 四个「绝对不要」（每个都造成过事故）
+
+| ❌ 不要 | 后果 |
+|---|---|
+| 给网关型节点加 `--accept-routes` | `table 52` 被灌入 LAN 网段 → **全屋 IPv4 黑洞**，SSH 都进不去 |
+| 在 `openclash_mangle` 加 41641 绕过 | 那是在 forward 链上，本机发出的包不经过 → 计数器涨但零效果 |
+| 给 DERP 服务器 IP 段加 `DIRECT` | 污染正常分流，且 IP 段会变 |
+| 用路由器自身 `curl` 做验收 | 走 local 表恒 200 / 走 `nat_output` 不受 LAN AC 限制 → 假绿 |
+
+### 11.5 最小可用组合（OpenClash 这一侧，就两条）
+
+```yaml
+# 源配置 rules 顶部
+  - PROCESS-NAME,tailscaled,DIRECT
+  - PROCESS-NAME,tailscale,DIRECT
+```
+
+```sh
+# 自定义防火墙钩子（每次 OpenClash 重启自动重插）
+nft insert rule inet fw4 mangle_output \
+    meta l4proto udp udp sport 41641 counter return comment "tailscale-udp-direct"
+```
+
+### 11.6 可移植性（换环境必须重取，不能照抄）
+
+IPv6 前缀、LAN 网关、私网段、tailnet 名、100.x 地址**全部会变**。
+所有脚本必须**从路由表动态取值**，不要硬编码 —— 模板见
+`docs/tailscale-home.md` §5（含「换环境后的重新适配清单」）。
+
+固定不变的只有：端口 `41641`、DERP region 编号、`accept_ra` 语义、
+`src_valid_mark` 冲突规律。
 

@@ -22,7 +22,9 @@
 ## 💡 这是什么
 
 一个 [Agent Skill](https://agentskills.io/specification)：让 AI 用自然语言帮你管理软路由上的 OpenClash ——
-加节点、调分流、配 DNS、排查代理不通、清理内存、管理订阅。
+加节点、调分流、配 DNS、排查代理不通、清理内存、管理订阅，
+以及打通「人在外面访问家里内网」这条线（Tailscale 打洞 / IPv6 直连 / CGNAT 判定，
+见 [`SKILL.md` §11](SKILL.md) + [`docs/tailscale-home.md`](docs/tailscale-home.md)）。
 
 **用起来是这样的：**
 
@@ -115,6 +117,7 @@ python <技能目录>/scripts/oc.py setup
 - 「为什么这个域名走了直连」
 - 「OpenClash 起不来了，帮我看看」
 - 「路由器内存占用怎么样，有能清的吗」
+- 「我在外面连家里 NAS 好慢，能不能打洞直连」
 
 ---
 
@@ -157,10 +160,13 @@ $OC forget -y                  # 🗑️ 删除配置
 ```text
 .
 ├── SKILL.md                    # 技能主体（AI 读这个）：流程 / 铁律 / 引路 / 环境坑
+├── docs/
+│   └── tailscale-home.md       # 家庭网络穿透：判据 / 必要步骤 / 失败清单 / 可移植性
 ├── scripts/
-│   └── oc.py                   # 管理工具（黑盒调用，用 --help 看用法）
+│   ├── oc.py                   # 管理工具（黑盒调用，用 --help 看用法）
+│   └── ts_ipv6_guard.sh        # 推送型：tailscaled 的 IPv6 直连自愈看门狗
 ├── tests/
-│   └── check_secrets.py        # 凭据扫描（公开仓红线）
+│   └── check_secrets.py        # 凭据扫描（凭据零进仓红线）
 ├── .github/workflows/ci.yml    # CI
 ├── SECURITY.md                 # 凭据纪律
 └── LICENSE
