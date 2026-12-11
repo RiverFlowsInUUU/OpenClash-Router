@@ -857,6 +857,55 @@ ip route show table 52
 | IPv6 地址有但 `netcheck` 不显示 | tailscaled 没重新 netcheck | `/etc/init.d/tailscale restart` |
 | 重启后 IPv6 直连消失 | `accept_ra` 被重置 | `cat /proc/sys/net/ipv6/conf/br-lan/accept_ra` |
 | 打洞通了但访问页面很慢 | 走的是 DERP 不是直连 | `tailscale ping` 看 `via` 后面是什么 |
+| 境外站全部 5 秒超时 / `000`，国内站正常 | **代理节点自己挂了**，不是 IPv6 也不是规则 | 见下方「节点 A/B」 |
+| 开 `ipv6_dns=1` 后代理变慢 | mihomo 对节点域名也解析 AAAA，v6 不通时多等一轮 | 见下方「AAAA 拖累」 |
+
+### 6.1 节点 A/B（境外全挂时第一步，别急着改配置）
+
+mihomo 日志里出现这种行就是在报节点连不上：
+
+```
+[TCP] dial Google (match RuleSet/google) mihomo --> dns.google:443 error:
+  pq.aws55.yydjc.top:443 connect error:
+    dial tcp [2406:da14:...]:443: i/o timeout
+    dial tcp 13.113.148.157:443: i/o timeout
+```
+
+**两个 `i/o timeout` 并列 = IPv4 和 IPv6 都不通 = 节点/IP 层面的问题**，与本地配置无关。
+
+验证方法（运行时切换，不改文件，可秒回滚）：
+
+```sh
+S=$(awk '/^secret:/{print $2}' /etc/openclash/proxy.yaml | tr -d '"')
+# 1. 看组链路：AI → Select → 具体节点
+curl -s -H "Authorization: Bearer $S" http://127.0.0.1:9090/proxies/AI     | grep -o '"now":"[^"]*"'
+curl -s -H "Authorization: Bearer $S" http://127.0.0.1:9090/proxies/Select | grep -o '"now":"[^"]*"'
+# 2. 切一个别的节点
+printf '{"name":"<另一个节点名>"}' > /tmp/sw.json
+curl -s -X PUT -H "Authorization: Bearer $S" -H "Content-Type: application/json" \
+  --data-binary @/tmp/sw.json http://127.0.0.1:9090/proxies/Select -w "%{http_code}\n"
+# 3. 复测 + 切回
+curl -s -o /dev/null -w "%{http_code}/%{time_total}\n" --max-time 8 https://www.google.com/
+```
+
+**注意**：`printf` 拼 JSON 时节点名的 emoji 必须字节精确。稳妥做法是先从
+`/proxies/<组>` 的 `"all"` 数组里 `grep` 出原名（带引号），直接拼进 JSON，不要手打 emoji。
+
+### 6.2 `ipv6_dns=1` 对代理的副作用
+
+开了 `ipv6_dns=1` 后顶层 `ipv6: true`（`yml_change.sh:582`），mihomo 连接**代理服务器域名**时
+也会解析 AAAA 并尝试 IPv6。若家宽到境外的 IPv6 路径不通，Go 的 Happy Eyeballs
+会在 IPv4 之后约 300ms 并发 IPv6，最坏情况是每次建连多等一轮超时。
+
+诊断：
+
+```sh
+S=$(awk '/^secret:/{print $2}' /etc/openclash/proxy.yaml | tr -d '"')
+curl -s -H "Authorization: Bearer $S" "http://127.0.0.1:9090/dns/query?name=<节点域名>&type=AAAA"
+```
+
+有 AAAA 返回就说明会走这条路。影响通常只有几百毫秒，**不值得为此关掉 IPv6**
+（关了方法②就废了）；但排障时要记得把它算进延迟账。
 
 ---
 
