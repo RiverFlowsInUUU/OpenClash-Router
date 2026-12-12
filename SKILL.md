@@ -822,6 +822,35 @@ tailscale netcheck | grep "IPv6:"
 | 给 DERP 服务器 IP 段加 `DIRECT` | 污染正常分流，且 IP 段会变 |
 | 用路由器自身 `curl` 做验收 | 走 local 表恒 200 / 走 `nat_output` 不受 LAN AC 限制 → 假绿 |
 | 只设 `ipv6_dns=1` 就以为国内有 AAAA | fake-ip-filter 之外一律空 AAAA，国内外全瞎（§4.11） |
+| 给 `100.64.0.0/10` 加 `DIRECT` | 那网段就是 tailnet 本身，等于告诉客户端「别走隧道」（§8.4） |
+
+### 11.4.1 三个「看着像好了其实是假的」判据
+
+排查打洞时最容易在这几处自我说服，**先记住它们不可信**：
+
+| 假信号 | 为什么不可信 | 换什么判据 |
+|---|---|---|
+| `status` 显示 `direct` | 接通了不代表能稳住，断线是几秒后的事 | **看存活时长**：`grep -oE 'up [0-9.]+s' mobile-relay.log` 或 `tailscale ping` 连打 20 次 |
+| `netcheck` 的 `MappingVariesByDestIP: false` | 这是**代理出口**的 NAT 属性，不是本机的。本机这层已被 mihomo 改写 | 本机直测 STUN，看两个目的地回报的端口是否相同（§4.12） |
+| 客户端日志里 `local [tunnel,utunN,utunN]` | iOS 上只要开着 VPN，所有 App 的 socket 都绑在这上面，**它永远是这个值**。看不出流量到底有没有走代理 | 出口 IP（`cdn-cgi/trace`）或存活时长 |
+
+> 最后一条尤其容易把人带偏：看到 `utun6` 就断言「流量还在隧道里，规则没生效」是错的。
+> 规则决定的是**出隧道之后交给谁**，不是 socket 绑在哪。
+
+### 11.4.2 PD 换前缀后必须手工清旧地址（自愈脚本也没覆盖）
+
+运营商 PPPoE 一重播，PD 就会变。旧前缀的 SLAAC 地址**不会自己过期**
+（`valid_lft` 常常还剩一两天），结果「有地址却 ping6 全丢」：
+
+```sh
+ping6 <公网v6>                        # 100% loss
+ping6 -S <新前缀的本地地址> <公网v6>   # 通 → 实锤是旧地址
+ip -6 addr del <旧前缀地址>/64 dev br-lan    # 路由器
+# Windows 侧同样要删，否则它也拿旧地址当源
+```
+
+判据升级：`netcheck` 里 IPv6 从 `(local)` 变成 `(stun)` 才算真恢复。
+详见 `docs/tailscale-home.md` §3.7 ④。
 
 ### 11.5 最小可用组合（OpenClash 这一侧，就两条）
 
@@ -849,6 +878,23 @@ nft insert rule inet fw4 mangle_output \
 fake-ip-filter:
   - "rule-set:cn"
 ```
+
+**第四条（2026-12-12 实测有效）**：客户端要访问 tailnet 时，本机发出的包也不能被吞。
+`100.64.0.0/10` 是 tailnet 的地址空间，交给 mihomo 等于让代理去解析一个只存在于
+tailnet 内的地址：
+
+```sh
+# 路由器自己发出的包
+nft insert rule inet fw4 mangle_output \
+    ip daddr 100.64.0.0/10 counter return comment "tailscale-cgnat-direct"
+# 局域网客户端经本机路由时
+nft insert rule inet fw4 mangle_prerouting \
+    ip daddr 100.64.0.0/10 counter return comment "tailscale-cgnat-direct-pre"
+```
+
+同样写进 `/etc/openclash/custom/openclash_custom_firewall_rules.sh`，清理按
+`100\.64\.0\.0/10` 匹配（不要按 comment）。验证：`nft list chain` 里 counter 在涨，
+且 `curl cdn-cgi/trace` 的出口仍是机场（说明别的 UDP 照旧走代理，没放宽范围）。
 
 ### 11.6 可移植性（换环境必须重取，不能照抄）
 

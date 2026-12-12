@@ -555,6 +555,42 @@ fi
 
 **判据**：重启路由器后，`tailscale ping` 仍显示 `via [...]`。
 
+> ### ⚠️ ④ 换 PD 之后：旧前缀地址不会自己消失（2026-12-12 真实事故）
+>
+> 上面三件套只保证「能拿到 IPv6」，**不保证「用对 IPv6」**。
+> 真实事故：运营商 PPPoE 重播 → 下发新 PD（`344e:fb98::/64` → `34ee:ac18::/64`），
+> 小米 LAN 前缀已经切到新的，RA 也正常，但 br-lan 上**旧前缀的 SLAAC 地址还挂着**
+> （`valid_lft` 还剩两天多，不会自己过期）。结果：
+>
+> ```
+> ip -6 addr show br-lan | grep 240e
+>   inet6 240e:3bc:34ee:ac18:...   ← 新的
+>   inet6 240e:3bc:344e:fb98:...   ← 旧的，仍然 Preferred
+> ping6 240e:ff:e020:98c:0:ff:b061:c306  → 100% loss   （源地址挑了旧的）
+> ping6 -S 240e:3bc:34ee:ac18:...       → 0% loss     （指定新地址就通）
+> ```
+>
+> **判据**：`ping6` 全丢，但 `ping6 -S <新前缀地址>` 通 → 就是旧地址在捣鬼。
+>
+> **修法**（两台设备都要做）：
+>
+> ```sh
+> # 路由器
+> ip -6 addr del 240e:3bc:344e:fb98:<ifid>/64 dev br-lan
+> # Windows
+> Get-NetIPAddress -AddressFamily IPv6 -InterfaceAlias WLAN |
+>   Where-Object { $_.IPAddress -like '240e:3bc:344e:fb98*' } |
+>   Remove-NetIPAddress -Confirm:$false
+> # 验证：tailscale netcheck 里 IPv6 的 endpoint 从 (local) 变成 (stun)
+> ```
+>
+> **`(local)` vs `(stun)` 是判断 IPv6 是否真可用的硬指标** ——
+> 地址在网卡上不等于能从它出网。`(local)` = 只有本地链路，没通过 STUN 探测；
+> `(stun)` = 真正可路由可达。日志见 `tailscaled` 的 `endpoints changed`。
+>
+> `ts_ipv6_guard.sh` 目前**没覆盖这个场景**（它只判断「有没有全局 v6」）。
+> 要补的话：发现 br-lan 有多个 `240e:` 前缀时，保留 `proto kernel_ra` 里最新那个，删掉其余。
+
 ### 3.8 验收（**绝对不能用的三种自测**）
 
 | ❌ 错误自测 | 为什么无效 |
@@ -772,6 +808,50 @@ fake-ip-filter:
 IPv6 DNS，这套就没用了。本项目必须把终端的 **IPv6 DNS 也指向内网 DNS**，
 否则境外域名会从 IPv6 DNS 拿到真实 AAAA，绕过整套设计。
 
+### 4.12 以为「路由器自己走代理」不影响 Tailscale 打洞
+
+**症状**：`tailscale ping` 能通、`status` 显示 `direct`，但**存活时间极短**
+（几十秒到几分钟就断，重连无数次），而 `tailscaled` 日志里没有明确错误。
+
+**原因**：`router_self_proxy=1` 时，路由器自己发出的 UDP 全被 TPROXY 交给 mihomo，
+mihomo 用**机场节点的 socket** 重新发出去 → 源端口和源 IP 全变：
+
+```
+本机 UDP 源 52834  →  STUN 回报 129.221.201.127:53671   （机场出口，端口被改写）
+再发一次  52840  →  STUN 回报 129.221.201.127:40383     （端口又变了）
+```
+
+映射不稳定 = 对端永远不知道往哪打洞；即使打通了，机场的 NAT 映射也随时回收。
+
+**判据**（一条命令，不用改任何配置）：
+
+```bash
+# 本机（不是路由器）跑，看映射端口的稳定性
+curl -s "https://www.cloudflare.com/cdn-cgi/trace" | grep '^ip='   # 出口是不是机场
+```
+
+或直接用 STUN 客户端对**两个不同目的地**各发一次，比对映射地址：
+端口不相同 → 映射随目的地变化或根本没保持 → 打洞不可能稳。
+
+> ⚠️ **别拿 `netcheck` 的 `MappingVariesByDestIP: false` 当免死金牌**。
+> 那是 mihomo 的出口 NAT 属性，不是你本机的。本机这一层已经被改写过了。
+
+**修法**：把 Tailscale 网段从 TPROXY 里摘出来，写进 OpenClash 的自定义防火墙钩子
+（`/etc/openclash/custom/openclash_custom_firewall_rules.sh`，每次重启自动重插）：
+
+```sh
+# 本机出站
+nft insert rule inet fw4 mangle_output \
+    ip daddr 100.64.0.0/10 counter return comment "tailscale-cgnat-direct"
+# 局域网转发（客户端经本机路由时）
+nft insert rule inet fw4 mangle_prerouting \
+    ip daddr 100.64.0.0/10 counter return comment "tailscale-cgnat-direct-pre"
+```
+
+**注意范围**：这条只放行「目标在 100.64.0.0/10」的包，**不影响其它 UDP**。
+如果想放行整条 UDP 出站，境外的 QUIC（YouTube 等）就不走代理了，会退到 TCP ——
+这是代价，要跟用户说清楚再决定，别默默放宽。
+
 ---
 
 ## 5 · 可移植性：换了网络环境，哪些要改
@@ -859,6 +939,10 @@ ip route show table 52
 | 打洞通了但访问页面很慢 | 走的是 DERP 不是直连 | `tailscale ping` 看 `via` 后面是什么 |
 | 境外站全部 5 秒超时 / `000`，国内站正常 | **代理节点自己挂了**，不是 IPv6 也不是规则 | 见下方「节点 A/B」 |
 | 开 `ipv6_dns=1` 后代理变慢 | mihomo 对节点域名也解析 AAAA，v6 不通时多等一轮 | 见下方「AAAA 拖累」 |
+| **有 `240e:` 地址但 `ping6` 全丢** | **旧 PD 前缀的 SLAAC 地址没清**（换前缀后必现） | `ping6 -S <新前缀地址>` 通就实锤，见 §3.7 ④ |
+| **`netcheck` 里 IPv6 带 `(local)` 不带 `(stun)`** | 同上，地址在网卡上但没通 STUN | `tailscale debug netmap` 看 endpoint 标记 |
+| **打洞时断时续、`direct` 但存活几十秒到几分钟** | 路由自身 UDP 走代理，映射端口被改写 | `curl -s https://www.cloudflare.com/cdn-cgi/trace \| grep ^ip=` 看是不是机场出口，见 §4.12 |
+| **Surge 里 `100.64.0.0/10` 有两条规则** | 前面那条 `DIRECT` 把后面那条废掉 | `grep '100.64.0.0/10'` 数一下行数，见 §8.4 |
 
 ### 6.1 节点 A/B（境外全挂时第一步，别急着改配置）
 
@@ -1037,6 +1121,26 @@ DOMAIN-SUFFIX,<你的tailnet>.ts.net,Home Tailnet
 要么直接访问节点的 tailnet IP（`100.x`），后者更稳。
 
 规则模式必须是**规则模式**，全局模式下规则不生效。
+
+### 8.4 同一条 CIDR 写了两遍，前面那条不动声色地把后面那条废掉（2026-12-12 真实事故）
+
+Surge 的 `[Rule]` **自上而下，先命中先走**。真实清单里同时存在：
+
+```ini
+IP-CIDR,100.64.0.0/10,DIRECT,no-resolve        # ← 前
+IP-CIDR,100.64.0.0/10,TailscaleNet,no-resolve  # ← 后，永远不生效
+```
+
+后果：**所有发往 tailnet 的包都被判成 DIRECT 直接扔出去**，根本不进 Tailscale 隧道。
+表面上「规则我加了」，实际上隧道形同虚设，`tailscale ping` 会走到 DERP 或者干脆不通。
+
+**判据**：`grep '100.64.0.0/10' <profile>` 输出多于一行 → 必有一条是死规则。
+删掉 `DIRECT` 那条，只留指向 `tailscale`/`TailscaleNet` 策略的那条。
+
+> ⚠️ **不要给 `100.64.0.0/10` 加 DIRECT**。
+> 这个网段就是 tailnet 本身，`DIRECT` 等于告诉 Surge「这些包不走隧道」。
+> 需要直连的是 **Alma/herdr 这类应用自己的中继域名**（如 `DOMAIN-SUFFIX,alma.now,DIRECT`），
+> 那两个是完全不同的事，别混在一起。
 
 ---
 
