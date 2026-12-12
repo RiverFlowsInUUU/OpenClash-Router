@@ -6,8 +6,12 @@
 > 而且家里这台路由器**正跑着 OpenClash 做透明代理**。
 >
 > ⚠️ 这个组合是本文的全部价值所在。脱离 OpenClash，
-> 网上任何一篇「Tailscale 回家」教程都比本文简单 —— 但它们**对你这个环境是错的**，
-> 因为它们的假设（有公网 IPv4、单层 NAT、设备上没有 TPROXY）你一条都不满足。
+> 网上任何一篇「Tailscale 回家」教程都比本文简单 —— 但它们**对这个组合是错的**，
+> 因为它们的假设（有公网 IPv4、单层 NAT、设备上没有 TPROXY）在这种环境里一条都不成立。
+>
+> **关于文中出现的设备名与地址**：`192.168.x`、`240e:...`、节点名等
+> 都是脱敏后的示例，不代表任何真实环境。亲自动手时一律以本机实测为准
+> （取法见 §5.1）。
 
 ---
 
@@ -47,7 +51,7 @@
 | 公网段（如 `14.x` / `113.x` / `1.x`…） | 真公网 | ✅ IPv4 打洞可行，走「端口映射」路线 |
 
 > **这一条必须第一个查。**
-> 本项目作者的环境就是 CGNAT（光猫 WAN 是 `100.64/10` 段），
+> 这个组合最常见的处境就是 CGNAT（光猫 WAN 是 `100.64/10` 段），
 > 结果花了两个小时配了两层端口映射（光猫 + 小米），
 > 最后 `tcpdump` 证明**入向包一个都没到** —— 包在运营商机房里就被 NAT 掉了。
 > 端口映射的配置项全部白做。
@@ -89,7 +93,7 @@ ping6 -c 3 2400:3200::1        # 阿里 IPv6 DNS，通就说明有 IPv6 出口
 
 ### 判定 C：这台路由器上的 OpenClash 会不会把 Tailscale 的流量吃掉？
 
-**这是本项目 80% 坑的来源，必查。**
+**这是 80% 坑的来源，必查。**
 
 ```bash
 uci get openclash.@openclash[0].enable_udp_proxy     # 1 = UDP 全量 TPROXY
@@ -117,7 +121,7 @@ tailscale netcheck | grep "IPv4:"                    # 显示的是机场 IP 而
                     ↑ 一台机器，一条规则，一个出口
 ```
 
-本项目实际拓扑：
+这个组合的典型拓扑（地址为示例）：
 
 ```
 光猫(拨号, WAN=100.64/10 即CGNAT, 自己也在做 NAT)
@@ -274,7 +278,7 @@ chain mangle_output     { type route hook output priority mangle; ... }
 ```
 
 本机发出的包走的是 **`mangle_output`**（output hook），
-转发流量才走 `mangle_prerouting`。**这是本项目最容易搞错的一点。**
+转发流量才走 `mangle_prerouting`。**这是最容易搞错的一点。**
 
 ```bash
 nft insert rule inet fw4 mangle_output \
@@ -302,7 +306,7 @@ tailscale debug restun
 有它 = 上层 NAT 支持端口保留（锥形/端口保留型）。
 **这是 IPv4 打洞能否成功的唯一硬指标。**
 
-**⚠️ 反例（本项目真实踩过）**：把同样的规则加在 `openclash_mangle` 链上：
+**⚠️ 反例（真实踩过）**：把同样的规则加在 `openclash_mangle` 链上：
 
 ```bash
 # ❌ 错的
@@ -322,7 +326,7 @@ nft insert rule inet fw4 openclash_mangle meta l4proto udp udp sport 41641 count
 #!/bin/sh
 # 清理时按 "udp sport 41641" 匹配，不要按 comment 匹配。
 # 原因：手工插的规则没有 comment，只按 comment 删会留下它，
-# 结果链里两条一样的规则并存，旧的那条还在前面 —— 本项目真实踩过。
+# 结果链里两条一样的规则并存，旧的那条还在前面 —— 真实踩过。
 nft list chain inet fw4 mangle_output >/dev/null 2>&1 || exit 0
 
 for h in $(nft -a list chain inet fw4 mangle_output 2>/dev/null \
@@ -349,7 +353,7 @@ busybox 1.37 上都能用，但上面的 `for h in $(...)` 写法不依赖它们
 
 ### 3.5 绝不加 `--accept-routes`（全屋断网事故的唯一原因）
 
-**这是本项目最严重的一次事故：全屋断网 3 小时，包括 SSH 都进不去。**
+**这是最严重的一次事故：全屋断网 3 小时，包括 SSH 都进不去。**
 
 机理：
 
@@ -406,7 +410,7 @@ ping fe80::xxxx:xxxx:xxxx:xxxx%<网卡序号>
 ssh -6 root@fe80::xxxx:xxxx:xxxx:xxxx%<网卡序号>
 ```
 
-本项目就是靠这条通道救回来的。
+这条路是唯一救得回来的。
 
 ### 3.6 IPv6 路线（CGNAT 环境下的唯一正解）
 
@@ -490,7 +494,7 @@ chain openclash_mangle {
 | 境外站点的 IPv6 直连 | **不受代理控制**，出口是你的真实 IPv6 |
 | `mihomo` 的 `/connections` 里看不到任何 IPv6 连接 | 正常，不是故障 |
 
-这就是为什么本项目的做法是「**境外域名一律不给 AAAA**」
+所以正确的做法是「**境外域名一律不给 AAAA**」
 （`fake-ip-filter` 只放 `rule-set:cn`，见 §4.11）——
 从 DNS 层掐掉境外 IPv6，让它们只能走 IPv4 + 代理。
 如果境外域名拿到了 AAAA，浏览器会优先用 IPv6 直连，**绕过全部分流规则**。
@@ -533,7 +537,7 @@ fi
 > **rc.local 有两件事容易踩**
 >
 > ① `rc.local` 执行时机很早，上游路由器的 RA 可能还没到，`GW` 取到空值 →
-> 这条兜底静默失效。本项目的实际部署里，rc.local 直接写了固定的上游 link-local
+> 这条兜底静默失效。实际部署里，rc.local 直接写了固定的上游 link-local
 > （`fe80::xxxx:xxxx:xxxx:xxxx`，从 `ip -6 neigh` 或上游 LAN 口 MAC 用 EUI-64 推出来），
 > 因为那台路由器不会换。
 > **可移植的写法**：rc.local 用动态取值（取不到就跳过，不报错），
@@ -635,7 +639,7 @@ fi
 **实际语义**：「允许其他节点主动连接到本设备」（相当于入站放行）。
 默认 false 时，别的节点 ping 本设备会超时 —— **这是正常现象，不是故障**。
 
-本项目实测（值得记下来，因为和直觉相反）：
+实测（值得记下来，因为和直觉相反）：
 - 设成 `true` 之后 `tailscale ping` **仍然超时**，用户侧体验「还是很卡」
 - 最终打通靠的是 IPv6，`allow-peer-access` 全程没起作用
 - IPv6 直连后即使它是 `false`，`tailscale ping` 也能拿到
@@ -701,7 +705,7 @@ tailscale set --advertise-routes=192.168.2.0/24
 | `status` Online 但 ping 超时，路径是 DERP | 只能中继，且中继 RTT 高 / 丢包 | 是，看 §3.6 换 IPv6 |
 | `status` Online、路径 direct，ping 仍超时 | `allow-peer-access = false` 且对方是「被动方」 | 看情况，见 §4.2 |
 
-**本项目的实测结论**：IPv6 直连建立后，`tailscale ping` 从路由器发出去是能通的
+**实测结论**：IPv6 直连建立后，`tailscale ping` 从路由器发出去是能通的
 （`pong ... via [240e:...] in 22–46ms`），此时 Surge 那边的 `allow-peer-access` 是
 `true`。但 §4.2 证明了它**不是**打通的原因 —— 别在下一次排障时又去改它。
 
@@ -734,7 +738,7 @@ tailscale ping -c 3 <节点名>          # 再看实际路径
 
 ### 4.10 看门狗的 `rm /tmp/ts_ok` 时序错误
 
-本项目写过一支「480 秒内没确认就自动回滚」的保险脚本，
+有一支「480 秒内没确认就自动回滚」的保险脚本，
 结果**保险自己把配置回滚了**：
 
 ```
@@ -805,7 +809,7 @@ fake-ip-filter:
 而 `www.baidu.com` 正常。
 
 **一个容易忽略的泄漏面**：客户端如果自己用 DoH/DoT，或用了运营商下发的
-IPv6 DNS，这套就没用了。本项目必须把终端的 **IPv6 DNS 也指向内网 DNS**，
+IPv6 DNS，这套就没用了。必须把终端的 **IPv6 DNS 也指向内网 DNS**，
 否则境外域名会从 IPv6 DNS 拿到真实 AAAA，绕过整套设计。
 
 ### 4.12 以为「路由器自己走代理」不影响 Tailscale 打洞
@@ -915,7 +919,7 @@ ip route show table 52
 | 环境 | 特征 | 该走哪条路 |
 |---|---|---|
 | **有公网 IPv4 + 单层 NAT** | 光猫 WAN 是公网段，`MappingVariesByDestIP: false` | IPv4 端口映射到软路由 41641，`stun4localport` 应出现 |
-| **CGNAT + 有 IPv6**（本项目） | 光猫 WAN 在 100.64/10，但能下发 PD | IPv6 直连（§3.6），**跳过所有端口映射** |
+| **CGNAT + 有 IPv6** | 光猫 WAN 在 100.64/10，但能下发 PD | IPv6 直连（§3.6），**跳过所有端口映射** |
 | **CGNAT + 无 IPv6** | 两个都没有 | 只能接受 DERP 中继；或打 10000 申请公网 IP；或自建国内 DERP |
 
 **第三种情况下唯一还有效的优化**：把 LuCI 换成单页应用面板
@@ -995,7 +999,7 @@ curl -s -H "Authorization: Bearer $S" "http://127.0.0.1:9090/dns/query?name=<节
 
 ## 7 · 与 dsh-remote / 其他远程工具的关系
 
-本项目还有一套 `dsh-remote`（WebRTC：LAN → P2P → TURN → Relay）。
+另外还有一套 `dsh-remote`（WebRTC：LAN → P2P → TURN → Relay）。
 两者**互不干扰**，但容易混淆：
 
 | | Tailscale | dsh-remote |
@@ -1110,7 +1114,7 @@ DOMAIN-SUFFIX,<你的tailnet>.ts.net,Home Tailnet
 **`listen-port` 什么时候有用、什么时候是废操作**：
 
 - ✅ 有用：家里有公网 IPv4，在光猫/路由器上把该端口 UDP 映射到设备
-- ❌ 无用：手机在蜂窝网上，运营商 CGNAT 不会给你保留端口 —— 本项目就是这种情况，
+- ❌ 无用：手机在蜂窝网上，运营商 CGNAT 不会给你保留端口 —— 常见情况就是这种，
   所以**不设 listen-port**（设了也不会生效，只是看着像配对了）
 
 **IPv6 场景下这两个参数全部无关**：IPv6 地址全球可路由，双方同时出站就能打通，
