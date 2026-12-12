@@ -821,8 +821,8 @@ IPv6 DNS，这套就没用了。必须把终端的 **IPv6 DNS 也指向内网 DN
 mihomo 用**机场节点的 socket** 重新发出去 → 源端口和源 IP 全变：
 
 ```
-本机 UDP 源 52834  →  STUN 回报 129.221.201.127:53671   （机场出口，端口被改写）
-再发一次  52840  →  STUN 回报 129.221.201.127:40383     （端口又变了）
+本机 UDP 源 52834  →  STUN 回报 <代理出口IP>:53671   （机场出口，端口被改写）
+再发一次  52840  →  STUN 回报 <同一个出口IP>:40383     （端口又变了）
 ```
 
 映射不稳定 = 对端永远不知道往哪打洞；即使打通了，机场的 NAT 映射也随时回收。
@@ -1024,6 +1024,69 @@ curl -s -H "Authorization: Bearer $S" "http://127.0.0.1:9090/dns/query?name=<节
 fake-ip-filter:
   - "+.r2049.cn"                        # 让 TURN 拿到真实 IP，别删
 ```
+
+### 7.1 ⚠️ 装了 Tailscale 之后，dsh-remote 会掉出 LAN 档（2026-12-12 实测）
+
+**症状**：装了 Tailscale 并登录之后，dsh-remote 明明在同一个局域网里，
+连接方式却从「局域网直连」变成「P2P」甚至「Relay」。手机端详情页显示的端点
+不再是 `192.168.x.x`，而是公网或 `100.x` 地址。
+
+**根因**（读 `ds-harness-remote/dist/index.js` 确认）：
+
+```js
+// 1) 候选地址的打分：真实网卡 450~500，tailscale 接口记 0 分
+const interfaceScore = tailscale ? 0 : physicalInterfaceScore(name2);
+// 2) 更关键的一步：系统路由优先级会直接影响候选顺序
+score: interfaceScore + (isPrivate(ip) ? 1e3 : 0) + (routePreference.get(ip) ?? 0)
+```
+
+而 Windows 上 Tailscale 装完会把 `InterfaceMetric` 设成 **5**，
+WLAN 默认是 **35** —— 于是 Tailscale 的 `100.x`（在代码里被判为 `cgnat` scope）
+优先于真实网卡的 `192.168.x`（`private` scope）被选中：
+
+```js
+// LAN 档要求两端都是 private，cgnat 属于「明确非 LAN」
+function isExplicitlyNonLanScope(s) { return s === "public" || s === "cgnat" || s === "reserved"; }
+```
+
+所以「明明在同一个局域网却显示 P2P」不是 dsh-remote 的 bug，
+是它拿去打洞的地址被系统路由表带偏了。
+
+**修法**（不动 Tailscale 功能，只调优先级）：
+
+```powershell
+# 真实网卡优先，Tailscale 降到最低
+Set-NetIPInterface -InterfaceAlias WLAN      -AddressFamily IPv4 -InterfaceMetric 1
+Set-NetIPInterface -InterfaceAlias Tailscale -AddressFamily IPv4 -InterfaceMetric 500
+```
+
+**判据**：手机端「设备 → 连接信息」应显示
+
+```
+连接方式   局域网直连
+候选路径   host · private → host · private
+手机端点   192.168.x.x:port
+电脑端点   192.168.x.x:port
+```
+
+**换环境要重做**：网卡名字（`WLAN` / `Wi-Fi` / `以太网`）和 metric 数值都要重取，
+用 `Get-NetIPInterface -AddressFamily IPv4` 先看现状。
+
+> **不是非改不可**：实测另一台设备走 IPv6 时是 `host · public → host · public`、
+> 5ms，比 LAN 的 12ms 还快。也就是说 IPv6 直连这条路本来就很好，
+> 只有「必须走 IPv4 内网」的场景才需要动 metric。
+
+### 7.2 Alma 的 mobile relay 也有同样的问题，但方向相反
+
+Alma 的移动中继在**手机开着 Surge 时**几乎打不通（几十秒断一次），
+关掉 Surge 之后立刻稳定（可连续数分钟）。
+
+原因不是 Surge 本身，而是 Surge 的 TUN 让 Alma 拿不到手机的真实 IPv6 候选，
+只能退到 IPv4 打洞。关掉之后手机的全球 IPv6 暴露出来，两端直接可路由，
+反而比打洞更稳。
+
+**结论**：「Alma 要不要开 Surge」和「dsh-remote 要不要走 LAN」是两个独立的取舍，
+不要试图用同一个配置同时满足 —— 真要在意，就接受其中一个降级。
 
 ---
 
