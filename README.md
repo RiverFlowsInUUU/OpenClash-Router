@@ -36,6 +36,22 @@ AI：自动连上路由器 → 侦查现状 → 给你「改什么/怎么回滚�
 
 ---
 
+## 🕳️ 最难的那条线：代理开着还想打洞回家
+
+透明代理和内网穿透是天然打架的——TPROXY 会把本机发出的 UDP 一并抓走，
+Tailscale 的 STUN 探测因此拿不到真实端口，打洞就永远停在 DERP 中继上。
+
+这个组合网上几乎没有对的教程。仓库里有一整篇
+[`docs/tailscale-home.md`](docs/tailscale-home.md) 专门讲它：
+
+- **三个判定**决定路线：是否 CGNAT / 有没有 IPv6 / OpenClash 有没有吃掉 tailscaled 的流量
+- **判据先行**：每一步都带验收命令，不靠「看起来好了」
+- **失败清单**：十几条试过但没用、且会把人带偏的做法，每条附原因
+- **假信号**：`status` 显示 `direct`、`MappingVariesByDestIP: false`、`local [utunN]`
+  这三个「看着像好了」的东西为什么不可信
+
+---
+
 ## 🎯 设计取向
 
 | | 取向 |
