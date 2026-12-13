@@ -592,8 +592,10 @@ fi
 > 地址在网卡上不等于能从它出网。`(local)` = 只有本地链路，没通过 STUN 探测；
 > `(stun)` = 真正可路由可达。日志见 `tailscaled` 的 `endpoints changed`。
 >
-> `ts_ipv6_guard.sh` 目前**没覆盖这个场景**（它只判断「有没有全局 v6」）。
-> 要补的话：发现 br-lan 有多个 `240e:` 前缀时，保留 `proto kernel_ra` 里最新那个，删掉其余。
+> `ts_ipv6_guard.sh` 已覆盖这个场景（步骤 3.5 `clean_stale_v6`）：
+> br-lan 上出现多个不同的 `240e:` /64 前缀时，保留 `preferred_lft` 最大的一条
+> （= RA 新发的），`ip -6 addr del` 掉其余；只有一个前缀时什么都不做。
+> 2026-12-13 13:40 实测删掉了一条残留的旧前缀地址，日志见 `/root/ts_ipv6_guard.log`。
 
 ### 3.8 验收（**绝对不能用的三种自测**）
 

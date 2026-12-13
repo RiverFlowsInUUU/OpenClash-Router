@@ -837,7 +837,7 @@ tailscale netcheck | grep "IPv6:"
 > 最后一条尤其容易把人带偏：看到 `utun6` 就断言「流量还在隧道里，规则没生效」是错的。
 > 规则决定的是**出隧道之后交给谁**，不是 socket 绑在哪。
 
-### 11.4.2 PD 换前缀后必须手工清旧地址（自愈脚本也没覆盖）
+### 11.4.2 PD 换前缀后的旧地址（guard 已自动清，手工步骤留作兜底）
 
 运营商 PPPoE 一重播，PD 就会变。旧前缀的 SLAAC 地址**不会自己过期**
 （`valid_lft` 常常还剩一两天），结果「有地址却 ping6 全丢」：
@@ -851,6 +851,10 @@ ip -6 addr del <旧前缀地址>/64 dev br-lan    # 路由器
 
 判据升级：`netcheck` 里 IPv6 从 `(local)` 变成 `(stun)` 才算真恢复。
 详见 `docs/tailscale-home.md` §3.7 ④。
+
+> `ts_ipv6_guard.sh` 步骤 3.5 `clean_stale_v6` 现在会自动做这件事：
+> 多个 `240e:` /64 前缀并存时保留 `preferred_lft` 最大的（RA 新发的）、`del` 其余。
+> 2026-12-13 13:40 实测清掉一条残留旧地址。上面的手工步骤只在 guard 没跑起来时用。
 
 ### 11.5 最小可用组合（OpenClash 这一侧，就两条）
 

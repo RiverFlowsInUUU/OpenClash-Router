@@ -49,6 +49,57 @@ if ! ip -6 route show default 2>/dev/null | grep -q "default via"; then
     fi
 fi
 
+# ─── 3.5 清理旧前缀残留地址 ──────────────────────────────────────
+# 运营商 PPPoE 重播会换 PD，旧前缀的 SLAAC 地址不会自己消失。系统会继续拿旧
+# 地址当源地址发包，于是「有 240e 地址却出不去网」—— 2026-12-12 早上正是如此。
+#
+# 判据：同一接口出现多个不同的 /64 前缀时，保留 preferred_lft 最大的那个（RA
+#       新发的），删掉其余。只有一个前缀时什么都不做。
+#
+# 注意：`ip -6 addr show` 把 valid_lft/preferred_lft 印在下一行，逐行 awk 拿
+#       不到。所以先把整段压成一行，再按 "inet6 " 切成一条条记录。
+clean_stale_v6() {
+    tmp=$(ip -6 addr show dev "$IFACE" 2>/dev/null | tr '\n' ' ' | sed 's/inet6 /\n/g' \
+        | grep 'scope global' \
+        | awk '{
+            addr = ""; plft = ""
+            for (i = 1; i <= NF; i++) {
+                if (addr == "" && $i ~ /^240e:[0-9a-f:]*\//) addr = $i
+                if ($i == "preferred_lft") { plft = $(i + 1); sub(/sec.*$/, "", plft) }
+            }
+            if (addr != "" && plft != "") print plft " " addr
+        }')
+    [ -z "$tmp" ] && return 0
+
+    n=0; best=-1; keep_pfx=""
+    while read -r lft a; do
+        [ -z "$a" ] && continue
+        n=$((n + 1))
+        pfx=$(echo "$a" | cut -d/ -f1 | cut -d: -f1-4)
+        if [ "$lft" -gt "$best" ] 2>/dev/null; then
+            best=$lft; keep_pfx=$pfx
+        fi
+    done <<EOFLIST
+$tmp
+EOFLIST
+
+    [ "$n" -lt 2 ] && return 0
+    [ -z "$keep_pfx" ] && return 0
+
+    while read -r lft a; do
+        [ -z "$a" ] && continue
+        pfx=$(echo "$a" | cut -d/ -f1 | cut -d: -f1-4)
+        if [ "$pfx" != "$keep_pfx" ]; then
+            ip -6 addr del "$a" dev "$IFACE" 2>/dev/null \
+                && stamp "FIX  removed stale v6 $a (kept prefix $keep_pfx)" \
+                || stamp "FAIL remove stale v6 $a"
+        fi
+    done <<EOFLIST
+$tmp
+EOFLIST
+}
+clean_stale_v6
+
 # ─── 4. 检查全局 IPv6（排除 ULA fd00::/8 与 link-local）────────────
 has_global=0
 if ip -6 addr show dev "$IFACE" 2>/dev/null \
