@@ -363,6 +363,32 @@ export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
 之后 `safety --config /etc/...`、`pull /etc/... ./work/x.yaml`、`push ./x.yaml /tmp/x.yaml`
 全部正常。PowerShell / cmd 不经过 MSYS，无此问题。
 
+### 设备侧 · SSH 密码登录报认证失败，但 LuCI 同密码能进 —— 先看是否「密码太长」
+
+**症状**：`oc.py` / paramiko / ssh 用 root+密码连 22 一直 `AuthenticationException: Authentication failed`
+（dropbear 只回通用失败，不提示原因）；同一密码 `POST /cgi-bin/luci/` 却能登录拿到 session。
+
+**判据（syslog 原文，一条定死）**：
+
+```
+dropbear[26039]: Too-long password attempt for 'root' from 192.0.2.13:54327
+```
+
+出现 `Too-long password attempt` 就是本坑。同时 `uci get dropbear.@dropbear[0].PasswordAuth` /
+`RootPasswordAuth` 都是 `on`、`Port` 是 `22` —— **不是**配置关了、不是密码错、不是密钥丢了。
+
+**原因**：dropbear 把密码长度上限设为 100 字节（上游 2019 年 commit `8b4f60a` "limit password length to 100"）。
+实测 103 字符的 root 密码：LuCI 走 libc `crypt()` 不设此限所以能登录，dropbear 直接判 `Too-long` 拒掉。
+（`oc.py setup` 最终是公钥登录、不受此限，但它的第一步要先密码连上 —— 也过不去。）
+
+**误判方向**：容易误以为「密钥丢了 / 账号被锁 / RootPasswordAuth 被关 / 密码错了」，
+于是反复 `setup`、翻 dropbear 配置、甚至去重置密码。**先抓 syslog 那句再动手。**
+
+**修法**（任选）：
+- 把 root 密码缩到 ≤100（如 64 位随机串），再跑 `oc.py setup` 部署公钥（之后不再依赖密码）；
+- 或 SSH 进不去时走 §7.1 的 LuCI 备援通道（读/改配置、重启都能做）。
+- 抓日志：SSH 不通时走 §7.1 的 ubus `log read`；能串口/本地登录就 `logread | grep 'Too-long'`。
+
 ### `apk` 可能永久卡死
 
 某些包的卸载钩子会等不存在的硬件（如 `adb-enablemodem` 跑
@@ -471,6 +497,8 @@ python <技能目录>/scripts/oc.py where      # 打印技能/脚本/配置绝�
 | `where` | 打印技能/脚本/配置绝对路径 |
 | `show-config` / `forget` | 查看 / 清除连接配置 |
 
+> SSH 被拒但 LuCI 能登（例如 §4 的 Too-long 密码）：按 **§7.1** 走 LuCI 的 OpenClash CGI 接口（读/改配置、重启），流程与页面编辑器等价。
+
 依赖缺失会自动 `pip install`（依次尝试普通 / `--user` / `--break-system-packages`）。
 
 ---
@@ -487,7 +515,66 @@ python "$SKILL/scripts/oc.py" setup --host <IP> --user root --password '<密码>
 `/etc/dropbear/authorized_keys`（权限 600）→ **用密钥重新验证** → 通过才保存。
 之后永久免密。更安全的做法：让用户自己跑无参数的 `setup`（交互式）。
 
-排障：连不上 → `ping <IP>`；认证失败 → 密钥丢了，重跑 `setup`；改过端口 → `--port`。
+排障：连不上 → `ping <IP>`；认证失败 → **先看 syslog 有没有 `Too-long password attempt`（§4 环境坑）**，不是它才按「密钥丢了，重跑 `setup`」；改过端口 → `--port`。
+
+### 7.1 · SSH 不可用时的 LuCI 备援通道（2026-12-19 实测）
+
+**何时用**：SSH 被拒（如 §4 的 Too-long 密码）/ 只想先看一眼 / SSH 端口不通，但浏览器能打开
+`http://<IP>/` 的 LuCI。走 HTTP + LuCI session，不依赖 SSH。原理 = 与页面里 OpenClash 的
+「配置编辑器 / 保存 / 重启」按钮同一组接口（`config_file_read` / `config_file_save` / `action`）。
+
+**要点（每条都是踩过的）**：
+
+- **登录**：`POST /cgi-bin/luci/`，表单字段 **`luci_username` 与 `luci_password`**（密码字段带 `luci_` 前缀）。
+  成功后持有 cookie `sysauth_http`；再 `GET /cgi-bin/luci/`，页面 HTML 里取 `"sessionid":"<32位hex>"`（给 ubus 用）。
+- **读**：`GET /cgi-bin/luci/admin/services/openclash/config_file_read?config_file=<URL编码的绝对路径>` → 返回文件正文。
+  - 例：`/etc/openclash/config/proxy.yaml`（源配置）、`/etc/openclash/proxy.yaml`（OpenClash 生成的运行配置）。
+  - ⚠️ 只传文件名（`proxy.yaml`）→ `HTTP 403 Invalid config file path`；`/etc/config/dropbear` 也 403（白名单只放 openclash 配置文件）。
+  - 系统配置/UCI 项：走 ubus `uci get`；syslog：走 ubus `log read`（见下）。
+- **写**：`POST /cgi-bin/luci/admin/services/openclash/config_file_save?config_file=<绝对路径>`，
+  `multipart/form-data`，字段名 **`content`**（文件名给 basename）→ JSON
+  `{"status":"success","file_info":{...},"backup_created":true}`（OpenClash 自动留一份 .bak；
+  也可用同一个接口先写一份 `proxy.yaml.bak-<日期>` 当显式备份）。整份覆盖：**必须在本地改好完整全文再存**
+  （读→精确替换→写回；修改处必须有断言，避免误改）。
+- **重启**：`GET /cgi-bin/luci/admin/services/openclash/action?action=restart` → `{"status":"success","action":"restart"}`；
+  等 ~15s，再按 §1 ⑥ 的判据验证（核心 API / 日志 / 真实链路）。
+- **ubus（可选，同一 session）**：`POST /ubus/`，JSON-RPC `{"jsonrpc":"2.0","id":1,"method":"call","params":["<sessionid>","<对象>","<方法>",{...}]}`
+  · `system board` / `uci get {config, section:"@dropbear[0]", option:"PasswordAuth"}` 正常；
+  · `log read {lines:400,"stream":false}` → `result[1].log[].msg`（syslog，查 `dropbear` 登录失败原文靠它）；
+  · `file list {path}` / `file stat {path}` 可用；**`file read` / `file write` 返回 `[6]`（PERMISSION_DENIED）** —— 读文件走上面的 CGI，别在这上面耗。
+- **验证已生效**：从运行配置 `/etc/openclash/proxy.yaml` 里取 `secret:`，用 `Authorization: Bearer <secret>`
+  请求 `http://<IP>:9090/providers/rules`（看某 provider 的 `ruleCount`/`updatedAt`）或 `/proxies/<组名>`（`all`/`now`）。
+- ⚠️ 换 provider 的 `url` 时如果把 `path` 留着不变，内核的旧缓存可能还没过期 → 不立刻重下。
+  把 `path` 改成**新文件名**（如 `./rule_provider/apple-full.mrs`）再重启，才会马上抓新文件、规则数立刻变。
+
+**最小骨架（Python requests）**：
+
+```python
+import requests, re
+BASE = "http://<IP>"; PW = "<你的密码>"
+s = requests.Session()
+s.post(BASE + "/cgi-bin/luci/", data={"luci_username": "root", "luci_password": PW})
+sid = re.search(r'"sessionid":"([0-9a-f]+)"', s.get(BASE + "/cgi-bin/luci/").text).group(1)
+
+def readf(path):
+    return s.get(BASE + "/cgi-bin/luci/admin/services/openclash/config_file_read",
+                 params={"config_file": path}).text
+
+def savef(path, text):
+    return s.post(BASE + "/cgi-bin/luci/admin/services/openclash/config_file_save",
+                  params={"config_file": path},
+                  files={"content": (path.split("/")[-1], text.encode(), "text/plain")}).json()
+
+orig = readf("/etc/openclash/config/proxy.yaml")      # 本地留一份原文 = 备份
+new  = orig.replace('OLD_LINE', 'NEW_LINE')            # 精确替换；断言 count==1
+assert orig != new
+assert savef("/etc/openclash/config/proxy.yaml", new)["status"] == "success"
+s.get(BASE + "/cgi-bin/luci/admin/services/openclash/action", params={"action": "restart"})
+# 等 15s → 用运行配置里的 secret 查 :9090/providers/rules 复核
+```
+
+**限制**：只能读 openclash 配置类路径（`/etc/openclash/**`）；改 UCI / 装包 / 看内存仍得 SSH 或（后续）另找接口。
+**改前先本地留底全文；改完必须复读 + 重启 + 内核 API 复核**，别存完就报成功。
 
 ---
 
