@@ -1,11 +1,25 @@
 ---
 name: openclash-router
-description: 通过 SSH 操作 OpenWrt/iStoreOS 路由器上的 OpenClash —— 改配置、加节点、调分流规则、切换运行模式、配 DNS、排查代理不通、清理内存、管理订阅。同时覆盖「人在外面访问家里内网」这条线：Tailscale 组建 tailnet、打洞直连与 DERP 中继的判别、CGNAT 判定、IPv6 直连、以及旁路由 TPROXY 与 Tailscale 的冲突。只要用户提到软路由、路由器、旁路由、OpenClash、Clash、Mihomo、机场节点、订阅、分流、DNS 泄露、代理连不上、Tailscale、打洞、内网穿透、回家访问 NAS 或路由器后台、P2P 连不上、CGNAT、DERP，或让你看/改家里的网络设备配置，就应该使用这个技能——即使用户没有明说"OpenClash"或"路由器"。它负责环境准备（自动装依赖）、建立免密 SSH 连接、安全改配置与回滚。
+description: 通过 SSH 操作 OpenWrt/iStoreOS 路由器上的 OpenClash —— 改配置、加节点、调分流规则、切换运行模式、配 DNS、排查代理不通、清理内存、管理订阅。只要用户提到软路由、路由器、旁路由、OpenClash、Clash、Mihomo、机场节点、订阅、分流、DNS 泄露、代理连不上，或让你看/改家里的网络设备配置，就应该使用这个技能——即使用户没有明说"OpenClash"或"路由器"。它负责环境准备（自动装依赖）、建立免密 SSH 连接、安全改配置与回滚。
 ---
 
 # OpenClash 路由器操作
 
 通过 SSH 管理装了 **OpenClash** 的 **OpenWrt / iStoreOS** 路由器。
+
+### 实测基线（2026-12-29；升级后请重新 `probe`，不要照抄）
+
+| 项 | 当前读数 |
+|---|---|
+| 系统 / 防火墙 | iStoreOS 25.12.7 · 内核 6.12.122 · `fw4`（nftables） |
+| 网络角色 | 旁路由（`network.wan.disabled=1`） |
+| 插件 / 内核 | OpenClash 启用 · `core_type=Meta` · `smart_enable=0` · `Mihomo Meta alpha-g6256b43`（非 Smart） |
+| 运行模式 | `fake-ip` + `rule` · 源配置 `/etc/openclash/config/proxy.yaml` · API 端口 `9090` |
+| 关键 UCI | `router_self_proxy=1` · `enable_redirect_dns=1` · `lan_ac_mode` 空 · `ipv6_enable=0` · `ipv6_dns=0` · `dhcp.dnsmasq.filter_aaaa=0` · `filter_aaaa_dns=0` · `enable_geoip_dat=1` |
+| 自定义防火墙钩子 | `/etc/openclash/custom/openclash_custom_firewall_rules.sh` 仅 `exit 0`（无额外规则） |
+| 覆写模块 | 仅 `default` 一条且 `enable=0` |
+
+> 上表是**观测快照**，不是要照着设的目标值；动手前仍以 `$OC probe` 与 `uci get` 的当场读数为准。
 
 ---
 
@@ -244,34 +258,31 @@ OpenWrt 官方对 `reload` 的通用语义是「重载配置（通常发 SIGHUP�
 > ⚠️ 先判断问题在哪一层 —— 把「插件层」的问题拿去查内核文档、
 > 或把「内核行为」问题当成插件 bug，都会绕远路。
 
-### ⚠️ 先分内核：Smart 内核 ≠ 上游内核
+### 先确认当前内核（不要凭记忆假设）
 
-OpenClash 自带一个**改装过的 Mihomo 内核**（作者 vernesong），多了一个上游没有的
-`smart` 策略组（LightGBM 模型预测节点质量）。**查文档前先确认用的是哪个**：
+OpenClash 可选用上游 Meta 内核，或作者改装的 Smart 内核（多一个 `smart` 策略组 + LightGBM）。
+**查文档前先实测当前用的是哪个**：
 
 ```bash
-$OC run "uci get openclash.@openclash[0].core_type"   # Smart 或 Meta
-$OC run "/etc/openclash/clash -v | head -1"           # 看版本串里有无 alpha-smart
+$OC run "uci get openclash.@openclash[0].core_type"   # Meta 或 Smart
+$OC run "/etc/openclash/clash -v | head -1"           # 版本串含 alpha-smart 才是 Smart
 ```
 
-用户机器上实测：`core_type=Smart`，版本串含 `alpha-smart`。
+当前软路由实测：`core_type=Meta`，`smart_enable=0`，
+版本串 `Mihomo Meta alpha-g6256b43 linux arm64 with go1.26.12`（无 `alpha-smart`）。
 
-| | 上游内核 | Smart 内核 |
+| | Meta（当前在用） | Smart（作者 fork） |
 |---|---|---|
 | 仓库 | [MetaCubeX/mihomo](https://github.com/MetaCubeX/mihomo/tree/Alpha) | [vernesong/mihomo](https://github.com/vernesong/mihomo/tree/Alpha)（**fork** 自上游，加 Smart） |
 | 特性 | 官方全部功能 | 上游全部 + `smart` 策略组 + LightGBM 模型 |
-| 发布 | Releases | [Releases: `Prerelease-Alpha`](https://github.com/vernesong/mihomo/releases)（`mihomo-<arch>-alpha-smart-<sha>.gz`）+ `LightGBM-Model` |
-| 源码关键路径 | — | `component/smart/`（weight/store/lightgbm）· `adapter/outboundgroup/smart.go` |
-| Issues | 有（活跃） | ❌ **无 Issues 通道**（`has_issues=false`）—— 别去那里提问 |
+| 源码关键路径 | 上游同目录 | `component/smart/`（weight/store/lightgbm）· `adapter/outboundgroup/smart.go` |
+| Issues | [Mihomo Issues](https://github.com/MetaCubeX/mihomo/issues) 可用 | ❌ **无 Issues 通道**（`has_issues=false`）→ 去 OpenClash Issues |
 
-**所以遇到 smart 相关问题的查法**：
-
-1. **配置层**：`type: smart` 的字段 —— 上游文档没有，只能看
-   [`adapter/outboundgroup/smart.go`](https://github.com/vernesong/mihomo/tree/Alpha/adapter/outboundgroup) 与 [`component/smart/`](https://github.com/vernesong/mihomo/tree/Alpha/component/smart)
-2. **下载/版本**：看 [Releases](https://github.com/vernesong/mihomo/releases)（只有 `Prerelease-Alpha` 一个 tag，滚动更新）
-3. **LightGBM 模型**：独立 release `LightGBM-Model`（`Model.bin`）
-4. **提问**：Smart 无 Issues ⇒ 去 [OpenClash Issues](https://github.com/vernesong/OpenClash/issues)（同一作者）
-5. **共性行为**：smart 以外的内核行为，仍以上游文档/源码为准
+当前 `Meta` 内核的字段含义、DNS 策略、分流规则、协议参数，一律以上游
+[Meta-Docs](https://github.com/MetaCubeX/Meta-Docs/tree/main/docs/config) /
+[Mihomo Wiki](https://wiki.metacubex.one/config/) 与 `MetaCubeX/mihomo` 源码为准。
+只有当实测 `core_type=Smart` 且版本串含 `alpha-smart` 时，才去查 `vernesong/mihomo` 的
+`adapter/outboundgroup/smart.go` 与 `component/smart/`（上游文档没有 `type: smart` 字段）。
 
 ### 怎么取用（可照抄）
 
@@ -291,14 +302,14 @@ curl -sL -o /tmp/mihomo-config.yaml \
   https://raw.githubusercontent.com/MetaCubeX/mihomo/Alpha/docs/config.yaml
 
 # ③ 内核层：在源码里定位实现（比读全仓快）
-#    上游： https://github.com/search?q=repo%3AMetaCubeX%2Fmihomo+关键词&type=code
-#    Smart：https://github.com/search?q=repo%3Avernesong%2Fmihomo+关键词&type=code
+#    Meta：https://github.com/search?q=repo%3AMetaCubeX%2Fmihomo+关键词&type=code
+#    Smart（仅当实测是 Smart 内核）：https://github.com/search?q=repo%3Avernesong%2Fmihomo+关键词&type=code
 ```
 
 ### ③ 内核实底层 · 关键词 → 源码位置
 
 问题渗到「文档没说清、字段不生效」时，去源码找答案。
-**先确认内核**（上方）—— Smart 问题去 `vernesong/mihomo`，其余去上游。
+**先确认内核**（上方）—— 当前 `Meta` 内核去 `MetaCubeX/mihomo`；仅当实测为 Smart 时去 `vernesong/mihomo`。
 常见入口（两边目录结构同源）：
 
 | 想查什么 | 去哪个目录 |
@@ -410,7 +421,7 @@ $OC run "apk info -L <包名> | grep -E '/etc/init.d|pre-deinstall'"
 |------|---------|-----------|
 | `quickstart` | **可视化首页（QuickStart 仪表盘）** | 首页消失 |
 | `linkease` | 易有云 + **iStore 应用商店后端** | 商店可能不可用 |
-| `startdhns` | 内网穿透 | 穿透失效（先问用户） |
+| `startdhns` | iStoreOS 自带内网穿透服务 | 穿透失效（先问用户） |
 | `wpad`/`hostapd` | WiFi | 无无线硬件时才可关 |
 
 **禁服务要连带处理 hotplug**（否则插拔 U 盘/网络变动会拉起来）：
@@ -461,12 +472,12 @@ Fake-IP 模式下 `dig` 无意义（返回假 IP），要看规则命中。
 **清理内存**：先出表格（服务/占用/作用/风险）给用户选，别自作主张卸。
 `clash` 占 200MB 属正常，别动。
 
-**Smart 策略组相关**（`type: smart` / LightGBM 模型 / `uselightgbm`）：
-这是 OpenClash 作者自制的内核特性，**上游文档里没有** ——
-字段含义与行为去 [vernesong/mihomo](https://github.com/vernesong/mihomo/tree/Alpha)
-（`adapter/outboundgroup/smart.go` · `component/smart/`），
-版本/模型去 [Releases](https://github.com/vernesong/mihomo/releases)。
-注意：**该仓无 Issues 通道**，提问去 OpenClash Issues（同一作者）。
+**内核特性查源**：当前 `core_type=Meta`、`smart_enable=0`，字段语义以上游
+[Meta-Docs](https://github.com/MetaCubeX/Meta-Docs/tree/main/docs/config) 与 `MetaCubeX/mihomo` 源码为准。
+仅当实测切到 `core_type=Smart` 时，`type: smart` / LightGBM / `uselightgbm`
+这类作者自制特性才去 [vernesong/mihomo](https://github.com/vernesong/mihomo/tree/Alpha)
+（`adapter/outboundgroup/smart.go` · `component/smart/`）与
+[Releases](https://github.com/vernesong/mihomo/releases) 查（该仓无 Issues，提问去 OpenClash Issues）。
 
 ---
 
@@ -478,12 +489,6 @@ Fake-IP 模式下 `dig` 无意义（返回假 IP），要看规则命中。
 ```bash
 python <技能目录>/scripts/oc.py where      # 打印技能/脚本/配置绝对路径
 ```
-
-另有一个**推送型脚本**（不通过 oc.py 调用，直接拷到路由器上跑）：
-
-| 脚本 | 用途 |
-|---|---|
-| `scripts/ts_ipv6_guard.sh` | 旁路由 tailscaled 的 IPv6 直连自愈看门狗（cron 每 5 分钟）。见 §11 |
 
 | 命令 | 用途 |
 |------|------|
@@ -607,12 +612,9 @@ s.get(BASE + "/cgi-bin/luci/admin/services/openclash/action", params={"action": 
 ├── config.json      (600)  连接信息，不含密码
 ├── id_ed25519       (600)  私钥
 ├── id_ed25519.pub   (644)  公钥（已部署到路由器）
-└── home-profile.md  (600)  本机真实拓扑档案（可选，见 §11.1）
 ```
 
-`home-profile.md` 是**本机实况**：几层 NAT、各段 IPv4/IPv6、设备 MAC、
-光猫/上游路由器的管理地址、历史事故时间线。
-它和 `config.json` 一样放在**仓库外**，因此可以写真实值 —— 这正是
+连接配置与私钥放在**仓库外**，因此可以保持权限 600、真实值不进公开仓库 ——
 「仓库里放方法论（脱敏），本地放实况（真实）」这个分工的关键。
 
 - 换位置：`OC_CONFIG=...`（显式指定后只认它，不存在报 5）
@@ -697,12 +699,12 @@ print('\n'.join(difflib.unified_diff(a,b,'old','now',lineterm='',n=1)))
 |--------|-------|-----------|---------|
 | `filter_aaaa_dns` | **`0`（多数情况）** | 它不是开关，是插件的「我改过 dnsmasq，停机要还原」标记 | 见下方专条 |
 | `dnsmasq_filter_aaaa` | 只在标记为 1 时存在 | 是 `filter_aaaa_dns=1` 时对 dnsmasq 原值的备份 | 同上 |
-| `core_type` | `Smart` | 内核被换（Smart↔Meta） | 绑定 Smart 的策略组行为异常 |
-| `smart_enable` | `1` | Smart 特性全关 | `smart_*` / `lgbm_*` 系列选项一起失效 |
-| `enable_geoip_dat` | 视部署 | 改变 GeoIP 加载方式 | 规则匹配异常 |
+| `core_type` | `Meta` | 内核被换（Meta↔Smart） | 策略组类型/内核行为异常 |
+| `smart_enable` | `0`（Meta 内核） | 与 `core_type=Smart` 矛盾 | Smart 特性与当前内核不一致 |
+| `enable_geoip_dat` | `1` | 改变 GeoIP 加载方式 | 规则匹配异常 |
 | 节点缺 `udp: true` | `udp: true` | **hysteria2 / tuic 等 QUIC 系协议握手失败** | **单个节点**超时，同组其他节点正常 |
 | `enable_redirect_dns` | `1` | DNS 劫持改为「防火墙转发」 | **所有 LAN 设备拿不到 fake-ip** |
-| `lan_ac_mode` | `0` | 访问控制切「白名单模式」 | **所有 LAN 设备流量被放行绕过代理** |
+| `lan_ac_mode` | 空（等价于 `0`，黑名单空=全走代理） | 访问控制切「白名单模式」 | **所有 LAN 设备流量被放行绕过代理** |
 
 > **`udp: true` 这一条最容易漏**：hysteria2 是 QUIC（UDP）协议，
 > 少了这一行服务端再好也连不上。判别法：把**同类型节点**放在一起对照，
@@ -729,7 +731,7 @@ fi
 
 | 部署 | 正确状态 |
 |---|---|
-| 无 IPv6 出口（旁路由常见） | `ipv6_dns=0`、`dhcp.dnsmasq.filter_aaaa=1`、`filter_aaaa_dns=0` |
+| 无 IPv6 出口（旁路由常见） | `ipv6_enable=0`、`ipv6_dns=0`、`dhcp.dnsmasq.filter_aaaa=0`、`filter_aaaa_dns=0` |
 | 要跑 IPv6 流量 | `ipv6_enable=1` + `ipv6_dns=1` ⇒ 插件自动把 dnsmasq 的 `filter_aaaa` 置 0 并记 `filter_aaaa_dns=1` |
 
 ⚠️ **手改 `filter_aaaa_dns=1` 是个坑**：`ipv6_dns=0` 时下次启动会被上面的 `else` 覆盖回 0；而 `restore_dnsmasq()` 会在它等于 1 时执行
@@ -855,144 +857,4 @@ cp -a /etc/config/openclash.bak-<日期> /etc/config/openclash && /etc/init.d/op
 - ❌ **只修了弹窗改的第一个选项就收工** → 「切防火墙转发」实际连改两项
   （`enable_redirect_dns` + `lan_ac_mode`），只修前一半，设备仍然全被排除。
   **UI 弹窗的副作用往往是复数，改完要逐项核对 UCI 与 nft 规则。**
-
----
-
-## 11 · 家庭网络穿透（Tailscale 回家访问内网）
-
-**触发**：Tailscale / 打洞 / 回家访问 NAS 或路由器后台 / 内网穿透 / CGNAT / P2P 连不上 / DERP 中继慢。
-
-> 完整步骤、判据、失败清单、可移植性说明 → [`docs/tailscale-home.md`](docs/tailscale-home.md)
-> 自愈脚本 → [`scripts/ts_ipv6_guard.sh`](scripts/ts_ipv6_guard.sh)
-
-### 11.1 动手前：先读本机档案
-
-```bash
-# 若存在，先读懂真实拓扑，再动手（这是仓库外文件，永不上传）
-cat ~/.config/openclash-mgmt/home-profile.md
-```
-
-没有就先建立（模板见 `docs/tailscale-home.md` §5.3）。
-**不要靠猜**：层数、网段、WAN 侧地址族，猜错一次就是两小时白干。
-
-### 11.2 三条判据（不满足就别往下走）
-
-```bash
-# ① 是不是 CGNAT（决定 IPv4 打洞是否物理可能）
-#    看光猫 WAN 侧 IPv4 是否落在 100.64.0.0/10
-#    是 → 停止一切端口映射工作，改走 IPv6（§11.3）
-
-# ② OpenClash 有没有把 tailscaled 的流量吃掉
-tailscale netcheck | grep "IPv4:"
-#    显示机场/代理出口 IP 而不是真实 WAN → router_self_proxy=1 在代理它
-#    显示 UDP: false、STUN 全 timeout → UDP TPROXY 在劫持它
-
-# ③ 有没有可用的 IPv6
-tailscale netcheck | grep "IPv6:"
-#    "no" 但 OS has support → 路由器没拿到全局 IPv6（br-lan 的 accept_ra 或前置设备）
-```
-
-### 11.3 两条路线（互斥，先判定再选）
-
-| 条件 | 路线 | 验收判据 |
-|---|---|---|
-| 光猫 WAN 是真公网 IPv4 | 端口映射到软路由 `41641` | `tailscale debug restun` 出现 `stun4localport` 且端口相同 |
-| CGNAT 但能下发 IPv6-PD | **IPv6 直连，不做任何端口映射** | `tailscale ping` 显示 `via [<全局IPv6>]` |
-| CGNAT 且无 IPv6 | 无解：接受 DERP / 打 10000 申请公网 IP / 自建国内 DERP | 只能优化体验（面板换 SPA），不能提速 |
-
-### 11.4 五个「绝对不要」（每个都造成过事故）
-
-| ❌ 不要 | 后果 |
-|---|---|
-| 给网关型节点加 `--accept-routes` | `table 52` 被灌入 LAN 网段 → **全屋 IPv4 黑洞**，SSH 都进不去 |
-| 在 `openclash_mangle` 加 41641 绕过 | 那是在 forward 链上，本机发出的包不经过 → 计数器涨但零效果 |
-| 给 DERP 服务器 IP 段加 `DIRECT` | 污染正常分流，且 IP 段会变 |
-| 用路由器自身 `curl` 做验收 | 走 local 表恒 200 / 走 `nat_output` 不受 LAN AC 限制 → 假绿 |
-| 只设 `ipv6_dns=1` 就以为国内有 AAAA | fake-ip-filter 之外一律空 AAAA，国内外全瞎（§4.11） |
-| 给 `100.64.0.0/10` 加 `DIRECT` | 那网段就是 tailnet 本身，等于告诉客户端「别走隧道」（§8.4） |
-
-### 11.4.1 三个「看着像好了其实是假的」判据
-
-排查打洞时最容易在这几处自我说服，**先记住它们不可信**：
-
-| 假信号 | 为什么不可信 | 换什么判据 |
-|---|---|---|
-| `status` 显示 `direct` | 接通了不代表能稳住，断线是几秒后的事 | **看存活时长**：`grep -oE 'up [0-9.]+s' mobile-relay.log` 或 `tailscale ping` 连打 20 次 |
-| `netcheck` 的 `MappingVariesByDestIP: false` | 这是**代理出口**的 NAT 属性，不是本机的。本机这层已被 mihomo 改写 | 本机直测 STUN，看两个目的地回报的端口是否相同（§4.12） |
-| 客户端日志里 `local [tunnel,utunN,utunN]` | iOS 上只要开着 VPN，所有 App 的 socket 都绑在这上面，**它永远是这个值**。看不出流量到底有没有走代理 | 出口 IP（`cdn-cgi/trace`）或存活时长 |
-
-> 最后一条尤其容易把人带偏：看到 `utun6` 就断言「流量还在隧道里，规则没生效」是错的。
-> 规则决定的是**出隧道之后交给谁**，不是 socket 绑在哪。
-
-### 11.4.2 PD 换前缀后的旧地址（guard 已自动清，手工步骤留作兜底）
-
-运营商 PPPoE 一重播，PD 就会变。旧前缀的 SLAAC 地址**不会自己过期**
-（`valid_lft` 常常还剩一两天），结果「有地址却 ping6 全丢」：
-
-```sh
-ping6 <公网v6>                        # 100% loss
-ping6 -S <新前缀的本地地址> <公网v6>   # 通 → 实锤是旧地址
-ip -6 addr del <旧前缀地址>/64 dev br-lan    # 路由器
-# Windows 侧同样要删，否则它也拿旧地址当源
-```
-
-判据升级：`netcheck` 里 IPv6 从 `(local)` 变成 `(stun)` 才算真恢复。
-详见 `docs/tailscale-home.md` §3.7 ④。
-
-> `ts_ipv6_guard.sh` 步骤 3.5 `clean_stale_v6` 现在会自动做这件事：
-> 多个 `240e:` /64 前缀并存时保留 `preferred_lft` 最大的（RA 新发的）、`del` 其余。
-> 2026-12-13 13:40 实测清掉一条残留旧地址。上面的手工步骤只在 guard 没跑起来时用。
-
-### 11.5 最小可用组合（OpenClash 这一侧，就两条）
-
-```yaml
-# 源配置 rules 顶部
-  - PROCESS-NAME,tailscaled,DIRECT
-  - PROCESS-NAME,tailscale,DIRECT
-```
-
-```sh
-# 自定义防火墙钩子（每次 OpenClash 重启自动重插）
-# 清理必须按 "udp sport 41641" 匹配，不要按 comment —— 手工插的规则没 comment，
-# 只按 comment 删会留下它，链里两条并存且旧的在前（本项目真实踩过）
-for h in $(nft -a list chain inet fw4 mangle_output 2>/dev/null \
-           | grep 'udp sport 41641' | sed 's/.*handle //'); do
-    nft delete rule inet fw4 mangle_output handle "$h" 2>/dev/null
-done
-nft insert rule inet fw4 mangle_output \
-    meta l4proto udp udp sport 41641 counter return comment "tailscale-udp-direct"
-```
-
-走 IPv6 时还要第三条（否则国内也拿不到 AAAA）：
-
-```yaml
-fake-ip-filter:
-  - "rule-set:cn"
-```
-
-**第四条（2026-12-12 实测有效）**：客户端要访问 tailnet 时，本机发出的包也不能被吞。
-`100.64.0.0/10` 是 tailnet 的地址空间，交给 mihomo 等于让代理去解析一个只存在于
-tailnet 内的地址：
-
-```sh
-# 路由器自己发出的包
-nft insert rule inet fw4 mangle_output \
-    ip daddr 100.64.0.0/10 counter return comment "tailscale-cgnat-direct"
-# 局域网客户端经本机路由时
-nft insert rule inet fw4 mangle_prerouting \
-    ip daddr 100.64.0.0/10 counter return comment "tailscale-cgnat-direct-pre"
-```
-
-同样写进 `/etc/openclash/custom/openclash_custom_firewall_rules.sh`，清理按
-`100\.64\.0\.0/10` 匹配（不要按 comment）。验证：`nft list chain` 里 counter 在涨，
-且 `curl cdn-cgi/trace` 的出口仍是机场（说明别的 UDP 照旧走代理，没放宽范围）。
-
-### 11.6 可移植性（换环境必须重取，不能照抄）
-
-IPv6 前缀、LAN 网关、私网段、tailnet 名、100.x 地址**全部会变**。
-所有脚本必须**从路由表动态取值**，不要硬编码 —— 模板见
-`docs/tailscale-home.md` §5（含「换环境后的重新适配清单」）。
-
-固定不变的只有：端口 `41641`、DERP region 编号、`accept_ra` 语义、
-`src_valid_mark` 冲突规律。
 
