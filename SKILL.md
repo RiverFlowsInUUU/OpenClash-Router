@@ -344,7 +344,7 @@ $OC run "grep -rn <选项名> /usr/share/openclash/ /etc/init.d/openclash"
 
 ## 4 · 环境坑（iStoreOS 实测，动手前扫一眼）
 
-> 本节第一条是**客户端侧**（跑 oc.py 的那台机器），其余是**设备侧**（路由器）。
+> 本节开头两条是**客户端侧**（跑 oc.py 的那台机器），其余是**设备侧**（路由器）。
 > 客户端侧先排掉，否则会误判成路由器的问题。
 
 ### 客户端侧 · Windows / Git Bash 会改写远端绝对路径（最先撞上）
@@ -373,6 +373,44 @@ export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1
 
 之后 `safety --config /etc/...`、`pull /etc/... ./work/x.yaml`、`push ./x.yaml /tmp/x.yaml`
 全部正常。PowerShell / cmd 不经过 MSYS，无此问题。
+
+### 客户端侧 · Git Bash 的 `/tmp` 与 Windows Python 的 `/tmp` 不是同一处（2026-12-31 实测）
+
+**症状**：把 `oc.py` 的输出重定向到 `/tmp/x.json`，再用本地 `python` 解析：
+
+```
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/oc_group.json'
+```
+
+而同一时刻 `ls -l /tmp/oc_group.json` **明明看得到这个文件**。
+
+**原因（实测三方对读，一条定死）**：同一路径字符串在三处解析成三个地方：
+
+| 谁解析 | `/tmp/_path_probe.txt` 解析成 | 结果 |
+|---|---|---|
+| Git Bash（写文件的一方） | `C:\Users\Administrator\.config\alma\scratch\` | 文件在这 |
+| Windows Python（读文件的一方） | `C:\tmp\` | `os.path.exists` → **False** |
+| `cygpath -w /tmp/x`（桥接） | 真实 Windows 路径 | `os.path.exists` → True |
+
+判据：`python -c "import os;print(os.path.abspath('/tmp/x'))"` 打出 `C:\tmp\x` → 就是本坑。
+
+**误判方向**：容易读成「`oc.py` 没产出 / 远端命令失败了」，于是去重跑、查 SSH、
+甚至怀疑内核 API 没返回。**别动路由器** —— 文件在，只是两边路径解析不同。
+
+**修法**（按优先级）：
+
+```bash
+# ① 首选：管道直接喂，不落地（最省事，也少一个要清理的临时文件）
+$OC run '...' | python -c "import sys,json; ..."
+
+# ② 必须落地时：用 cygpath 换成 Windows 路径再交给 python
+python -c "import os,sys;print(os.path.exists(sys.argv[1]))" "$(cygpath -w /tmp/x.json)"
+
+# ③ 或者干脆用工作区相对路径 ./work/x.json，两边解析一致
+```
+
+> 注意 `push ./x.yaml /tmp/x.yaml` 里的 `/tmp/x.yaml` 是**远端**路径，不受本坑影响
+> —— 本坑只咬**本地**那半边（重定向目标、给本地 python 的路径参数）。
 
 ### 设备侧 · SSH 密码登录报认证失败，但 LuCI 同密码能进 —— 先看是否「密码太长」
 
@@ -441,6 +479,47 @@ $OC run "mv /etc/hotplug.d/block/09-quickstart /etc/hotplug.d/block/09-quickstar
 - `lsmod` 的 `nf_tables` 大小会溢出成天文数字，算模块占用要剔除异常值
 - BusyBox `ps` 没有 RSS 字段，读 `/proc/*/status` 的 `VmRSS`
 - BusyBox 缺 `diff`/`comm`/`timeout`/`cat -A`，复杂文本处理放本地做
+
+### BusyBox `ls` 不认 GNU 的 `--time-style`（2026-12-31 实测）
+
+**症状**：想看配置文件的精确修改时间，跑了 GNU 习惯的写法：
+
+```bash
+$OC run 'ls -l --time-style=+%H:%M /etc/openclash/config/proxy.yaml'
+```
+
+远端**真实**行为是报错并退出 1：
+
+```
+ls: unrecognized option: time-style=+%H:%M
+BusyBox v1.37.0 ... multi-call binary.
+Usage: ls [-1AaCxdLHRFplinshrSXvctu] [-w WIDTH] [FILE]...
+（接一大段 usage）
+退出码=1
+```
+
+⚠️ **但 `oc.py` 把远端 stderr 单独走 `[stderr]` 通道**，stdout 只剩命令回显和
+`[exit=1]` 标记。所以一旦丢掉 stderr（`2>/dev/null`，或没注意工具分开收 stdout/stderr），
+你看到的 stdout 就是**近乎空白** —— 极易读成「文件不存在」。
+
+**判据**：远端退出码 `1` + stderr 含 `unrecognized option: time-style` → 是**参数不认**，
+不是文件不存在、不是路径写错。
+
+**误判方向**：会引向「配置文件没了 / 路径记错了」，于是去 `pull` 备份、
+怀疑源配置丢失，甚至往 §10 的「被改坏了」流程里钻 —— 而文件一直好好在那儿。
+
+**修法**（两条都实测通过）：
+
+```bash
+$OC run 'ls -l --full-time /etc/openclash/config/proxy.yaml'
+# -rw-r--r-- 1 root root 20686 2026-12-30 20:01:46 +0800 ...   ← 秒级 + 时区，退出码 0
+
+$OC run 'ls -l /etc/openclash/config/proxy.yaml'
+# -rw-r--r-- 1 root root 20686 Dec 30 20:01 ...                ← 分钟级，但没年份
+```
+
+> 排查「源配置 vs 运行配置谁更新」这种时间线问题时优先用 `--full-time`：
+> 裸 `ls -l` 的 `Dec 30 20:01` **不带年份**，跨年时会算错谁新谁旧。
 
 ### 别碰这些
 
